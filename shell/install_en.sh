@@ -4170,18 +4170,105 @@ handleNginx() {
     fi
 }
 
-# Scheduled task to update tls certificate
-installCronTLS() {
-    if [[ -z "${btDomain}" ]]; then
-        echoContent skyBlue "\nProgress$1/${totalProgress}: Add scheduled maintenance certificate"
-        crontab -l >/etc/v2ray-agent/backup_crontab.cron
-        local historyCrontab
-        historyCrontab=$(sed '/v2ray-agent/d;/acme.sh/d' /etc/v2ray-agent/backup_crontab.cron)
-        echo "${historyCrontab}" >/etc/v2ray-agent/backup_crontab.cron
-        echo "30 1 * * * /bin/bash /etc/v2ray-agent/install.sh RenewTLS >> /etc/v2ray-agent/crontab_tls.log 2>&1" >>/etc/v2ray-agent/backup_crontab.cron
-        crontab /etc/v2ray-agent/backup_crontab.cron
-        echoContent green "\n ---> Add scheduled maintenance certificate successfully"
+# Check whether the target domain uses an externally managed certificate (certd / symlink / non-acme.sh)
+isExternalCertDomain() {
+    local targetDomain=$1
+    [[ -n "${targetDomain}" ]] || return 1
+    local certPath="/etc/v2ray-agent/tls/${targetDomain}.crt"
+    if readCertMeta "${targetDomain}"; then
+        if [[ "${certMetaMode}" == "external" ]]; then
+            return 0
+        fi
+        if [[ -L "${certPath}" ]]; then
+            return 0
+        fi
+        if [[ "${certMetaMode}" == "acme" ]]; then
+            return 1
+        fi
+    elif [[ -L "${certPath}" ]]; then
+        return 0
     fi
+
+    local dnsRoot
+    dnsRoot=$(echo "${targetDomain}" | awk -F "." '{$1="";print $0}' | sed 's/^[[:space:]]*//' | sed 's/ /./g')
+    local hasAcme=false
+    if [[ -s "$HOME/.acme.sh/${targetDomain}_ecc/${targetDomain}.cer" && -s "$HOME/.acme.sh/${targetDomain}_ecc/${targetDomain}.key" ]]; then
+        hasAcme=true
+    elif [[ -n "${dnsRoot}" ]] && compgen -G "$HOME/.acme.sh/*${dnsRoot}_ecc/*${dnsRoot}.cer" >/dev/null 2>&1; then
+        hasAcme=true
+    fi
+    if [[ "${hasAcme}" == false && -e "${certPath}" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# Update or remove only this script's TLS cron entry without deleting UpdateGeo or user-managed acme.sh jobs
+updateV2RayAgentTLSCron() {
+    local cronTaskMode=$1
+    local stripAcme=${2:-false}
+    local cronFile="/etc/v2ray-agent/backup_crontab.cron"
+    local currentCron filteredCron
+    currentCron=$(crontab -l 2>/dev/null || true)
+
+    if [[ "${cronTaskMode}" == "none" ]]; then
+        if ! printf '%s\n' "${currentCron}" | grep -qE '/etc/v2ray-agent/install\.sh[[:space:]]+(RenewTLS|ReloadTLS)([[:space:]]|$)'; then
+            return 0
+        fi
+    fi
+
+    if [[ "${stripAcme}" == "true" ]]; then
+        filteredCron=$(printf '%s\n' "${currentCron}" | sed -E '/\/etc\/v2ray-agent\/install\.sh[[:space:]]+(RenewTLS|ReloadTLS)([[:space:]]|$)/d;/acme\.sh/d;/^[[:space:]]*$/d')
+    else
+        filteredCron=$(printf '%s\n' "${currentCron}" | sed -E '/\/etc\/v2ray-agent\/install\.sh[[:space:]]+(RenewTLS|ReloadTLS)([[:space:]]|$)/d;/^[[:space:]]*$/d')
+    fi
+
+    mkdir -p /etc/v2ray-agent
+    : >"${cronFile}"
+    if [[ -n "${filteredCron}" ]]; then
+        printf '%s\n' "${filteredCron}" >>"${cronFile}"
+    fi
+    if [[ "${cronTaskMode}" == "RenewTLS" || "${cronTaskMode}" == "ReloadTLS" ]]; then
+        printf '30 1 * * * /bin/bash /etc/v2ray-agent/install.sh %s >> /etc/v2ray-agent/crontab_tls.log 2>&1\n' "${cronTaskMode}" >>"${cronFile}"
+    fi
+    crontab "${cronFile}"
+}
+
+# Scheduled task to update/reload tls certificate
+installCronTLS() {
+    if [[ -n "${btDomain}" ]]; then
+        return 0
+    fi
+
+    local targetDomain=${domain:-${currentHost}}
+    if isExternalCertDomain "${targetDomain}"; then
+        echoContent skyBlue "\nProgress $1/${totalProgress}: External certificate reload task (optional)"
+        echoContent yellow " ---> External certificate detected (your source certificate will never be renewed/modified, and acme.sh is not required)"
+        echoContent yellow " ---> Skip this if your remote certd already triggers: /bin/bash /etc/v2ray-agent/install.sh ReloadTLS"
+        if [[ -n "${lastInstallationConfig}" ]]; then
+            if crontab -l 2>/dev/null | grep -qE '/etc/v2ray-agent/install\.sh[[:space:]]+ReloadTLS([[:space:]]|$)'; then
+                echoContent green " ---> Keeping existing external certificate reload task (ReloadTLS)"
+            else
+                updateV2RayAgentTLSCron "none" "false"
+                echoContent green " ---> Skipped certificate cron task (trigger via remote certd or manual ReloadTLS)"
+            fi
+            return 0
+        fi
+        local addReloadCron=n
+        read -r -p "Add a daily 01:30 read-only check to auto-reload on external cert updates? [y/N, default n to skip]:" addReloadCron
+        if [[ "${addReloadCron}" == "y" || "${addReloadCron}" == "Y" ]]; then
+            updateV2RayAgentTLSCron "ReloadTLS" "false"
+            echoContent green "\n ---> Added external certificate reload fallback task (ReloadTLS, read-only hash check & reload only)"
+        else
+            updateV2RayAgentTLSCron "none" "false"
+            echoContent green "\n ---> Skipped certificate cron task (trigger via certd post-deploy SSH: /bin/bash /etc/v2ray-agent/install.sh ReloadTLS)"
+        fi
+        return 0
+    fi
+
+    echoContent skyBlue "\nProgress$1/${totalProgress}: Add scheduled maintenance certificate (acme.sh)"
+    updateV2RayAgentTLSCron "RenewTLS" "true"
+    echoContent green "\n ---> Add scheduled maintenance certificate successfully"
 }
 # Scheduled tasks update geo files
 installCronUpdateGeo() {
@@ -4480,6 +4567,18 @@ manageCertificateMenu() {
             reloadCore || return 1
             if hasManagedNginxConfig && isNginxRunning; then
                 handleNginx reload || return 1
+            fi
+            if crontab -l 2>/dev/null | grep -qE '/etc/v2ray-agent/install\.sh[[:space:]]+RenewTLS([[:space:]]|$)'; then
+                local switchCronChoice=n
+                echoContent yellow " ---> Detected previous acme.sh renewal cron (RenewTLS) after switching to external certificate"
+                read -r -p "Switch to daily 01:30 read-only external cert reload (ReloadTLS)? [y/N, default n to remove]:" switchCronChoice
+                if [[ "${switchCronChoice}" == "y" || "${switchCronChoice}" == "Y" ]]; then
+                    updateV2RayAgentTLSCron "ReloadTLS" "false"
+                    echoContent green " ---> Switched cron task to external certificate reload (ReloadTLS)"
+                else
+                    updateV2RayAgentTLSCron "none" "false"
+                    echoContent green " ---> Removed previous certificate renewal cron task"
+                fi
             fi
             echoContent green " ---> Certificate rebound and services reloaded"
         fi

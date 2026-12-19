@@ -4207,18 +4207,105 @@ handleNginx() {
     fi
 }
 
-# 定时任务更新tls证书
-installCronTLS() {
-    if [[ -z "${btDomain}" ]]; then
-        echoContent skyBlue "\n进度 $1/${totalProgress} : 添加定时维护证书"
-        crontab -l >/etc/v2ray-agent/backup_crontab.cron
-        local historyCrontab
-        historyCrontab=$(sed '/v2ray-agent/d;/acme.sh/d' /etc/v2ray-agent/backup_crontab.cron)
-        echo "${historyCrontab}" >/etc/v2ray-agent/backup_crontab.cron
-        echo "30 1 * * * /bin/bash /etc/v2ray-agent/install.sh RenewTLS >> /etc/v2ray-agent/crontab_tls.log 2>&1" >>/etc/v2ray-agent/backup_crontab.cron
-        crontab /etc/v2ray-agent/backup_crontab.cron
-        echoContent green "\n ---> 添加定时维护证书成功"
+# 判断指定域名当前是否使用外部托管证书（certd / 软链 / 非 acme.sh）
+isExternalCertDomain() {
+    local targetDomain=$1
+    [[ -n "${targetDomain}" ]] || return 1
+    local certPath="/etc/v2ray-agent/tls/${targetDomain}.crt"
+    if readCertMeta "${targetDomain}"; then
+        if [[ "${certMetaMode}" == "external" ]]; then
+            return 0
+        fi
+        if [[ -L "${certPath}" ]]; then
+            return 0
+        fi
+        if [[ "${certMetaMode}" == "acme" ]]; then
+            return 1
+        fi
+    elif [[ -L "${certPath}" ]]; then
+        return 0
     fi
+
+    local dnsRoot
+    dnsRoot=$(echo "${targetDomain}" | awk -F "." '{$1="";print $0}' | sed 's/^[[:space:]]*//' | sed 's/ /./g')
+    local hasAcme=false
+    if [[ -s "$HOME/.acme.sh/${targetDomain}_ecc/${targetDomain}.cer" && -s "$HOME/.acme.sh/${targetDomain}_ecc/${targetDomain}.key" ]]; then
+        hasAcme=true
+    elif [[ -n "${dnsRoot}" ]] && compgen -G "$HOME/.acme.sh/*${dnsRoot}_ecc/*${dnsRoot}.cer" >/dev/null 2>&1; then
+        hasAcme=true
+    fi
+    if [[ "${hasAcme}" == false && -e "${certPath}" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# 更新或清理脚本自身的 TLS 定时任务（不误删 UpdateGeo 及外部模式下的用户自带 acme.sh 任务）
+updateV2RayAgentTLSCron() {
+    local cronTaskMode=$1
+    local stripAcme=${2:-false}
+    local cronFile="/etc/v2ray-agent/backup_crontab.cron"
+    local currentCron filteredCron
+    currentCron=$(crontab -l 2>/dev/null || true)
+
+    if [[ "${cronTaskMode}" == "none" ]]; then
+        if ! printf '%s\n' "${currentCron}" | grep -qE '/etc/v2ray-agent/install\.sh[[:space:]]+(RenewTLS|ReloadTLS)([[:space:]]|$)'; then
+            return 0
+        fi
+    fi
+
+    if [[ "${stripAcme}" == "true" ]]; then
+        filteredCron=$(printf '%s\n' "${currentCron}" | sed -E '/\/etc\/v2ray-agent\/install\.sh[[:space:]]+(RenewTLS|ReloadTLS)([[:space:]]|$)/d;/acme\.sh/d;/^[[:space:]]*$/d')
+    else
+        filteredCron=$(printf '%s\n' "${currentCron}" | sed -E '/\/etc\/v2ray-agent\/install\.sh[[:space:]]+(RenewTLS|ReloadTLS)([[:space:]]|$)/d;/^[[:space:]]*$/d')
+    fi
+
+    mkdir -p /etc/v2ray-agent
+    : >"${cronFile}"
+    if [[ -n "${filteredCron}" ]]; then
+        printf '%s\n' "${filteredCron}" >>"${cronFile}"
+    fi
+    if [[ "${cronTaskMode}" == "RenewTLS" || "${cronTaskMode}" == "ReloadTLS" ]]; then
+        printf '30 1 * * * /bin/bash /etc/v2ray-agent/install.sh %s >> /etc/v2ray-agent/crontab_tls.log 2>&1\n' "${cronTaskMode}" >>"${cronFile}"
+    fi
+    crontab "${cronFile}"
+}
+
+# 定时任务更新/重载tls证书
+installCronTLS() {
+    if [[ -n "${btDomain}" ]]; then
+        return 0
+    fi
+
+    local targetDomain=${domain:-${currentHost}}
+    if isExternalCertDomain "${targetDomain}"; then
+        echoContent skyBlue "\n进度 $1/${totalProgress} : 配置外部证书变更重载（可选）"
+        echoContent yellow " ---> 检测到当前使用外部托管证书（不会自动申请/修改你的源证书，也无需 acme.sh）"
+        echoContent yellow " ---> 若已在远端 certd 配置部署后置 SSH 命令（/bin/bash /etc/v2ray-agent/install.sh ReloadTLS），可直接跳过"
+        if [[ -n "${lastInstallationConfig}" ]]; then
+            if crontab -l 2>/dev/null | grep -qE '/etc/v2ray-agent/install\.sh[[:space:]]+ReloadTLS([[:space:]]|$)'; then
+                echoContent green " ---> 沿用已有的外部证书变更自动重载任务（ReloadTLS）"
+            else
+                updateV2RayAgentTLSCron "none" "false"
+                echoContent green " ---> 已跳过证书定时任务（交由远端 certd 或手动执行 ReloadTLS 触发）"
+            fi
+            return 0
+        fi
+        local addReloadCron=n
+        read -r -p "是否添加每日 01:30 只读检测外部证书变化并自动热重载的兜底任务？[y/N，默认 n 跳过]:" addReloadCron
+        if [[ "${addReloadCron}" == "y" || "${addReloadCron}" == "Y" ]]; then
+            updateV2RayAgentTLSCron "ReloadTLS" "false"
+            echoContent green "\n ---> 已添加外部证书变更自动重载任务（ReloadTLS，仅只读校验指纹并热重载，不申请/修改源证书）"
+        else
+            updateV2RayAgentTLSCron "none" "false"
+            echoContent green "\n ---> 已跳过证书定时任务（可通过 certd 后置 SSH 命令触发：/bin/bash /etc/v2ray-agent/install.sh ReloadTLS）"
+        fi
+        return 0
+    fi
+
+    echoContent skyBlue "\n进度 $1/${totalProgress} : 添加定时维护证书（acme.sh）"
+    updateV2RayAgentTLSCron "RenewTLS" "true"
+    echoContent green "\n ---> 添加定时维护证书成功"
 }
 # 定时任务更新geo文件
 installCronUpdateGeo() {
@@ -4520,6 +4607,18 @@ manageCertificateMenu() {
             reloadCore || return 1
             if hasManagedNginxConfig && isNginxRunning; then
                 handleNginx reload || return 1
+            fi
+            if crontab -l 2>/dev/null | grep -qE '/etc/v2ray-agent/install\.sh[[:space:]]+RenewTLS([[:space:]]|$)'; then
+                local switchCronChoice=n
+                echoContent yellow " ---> 检测到原 acme.sh 证书续签定时任务（RenewTLS），当前已切换为外部证书"
+                read -r -p "是否改为每日 01:30 只读检测外部证书变化并自动热重载（ReloadTLS）？[y/N，默认 n 直接移除]:" switchCronChoice
+                if [[ "${switchCronChoice}" == "y" || "${switchCronChoice}" == "Y" ]]; then
+                    updateV2RayAgentTLSCron "ReloadTLS" "false"
+                    echoContent green " ---> 已切换为外部证书变更热重载任务（ReloadTLS）"
+                else
+                    updateV2RayAgentTLSCron "none" "false"
+                    echoContent green " ---> 已移除原证书续签定时任务"
+                fi
             fi
             echoContent green " ---> 证书切换并重载服务完成"
         fi
