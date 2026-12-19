@@ -3944,6 +3944,15 @@ randomNum() {
         echo $((RANDOM % $2 + $1))
     fi
 }
+# 安全清空伪装站目录（仅清理脚本托管默认目录或包含 check 标记文件的目录，防误删用户自有站点）
+cleanNginxStaticDir() {
+    local targetDir=${nginxStaticPath%/}
+    [[ -n "${targetDir}" && "${targetDir}" != "/" && "${targetDir}" == /*/* && -d "${targetDir}" ]] || return 0
+    if [[ "${targetDir}" == "/usr/share/nginx/html" || "${targetDir}" == "/etc/v2ray-agent/nginx/html" || -f "${targetDir}/check" ]]; then
+        find "${targetDir}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    fi
+}
+
 # Nginx伪装博客
 nginxBlog() {
     mkdir -p "${nginxStaticPath}"
@@ -3962,7 +3971,7 @@ nginxBlog() {
         fi
 
         if [[ "${nginxBlogInstallStatus}" == "y" ]]; then
-            rm -rf "${nginxStaticPath}*"
+            cleanNginxStaticDir
             #  randomNum=$((RANDOM % 6 + 1))
             randomNum=$(randomNum 1 9)
             if [[ "${release}" == "alpine" ]]; then
@@ -3972,13 +3981,13 @@ nginxBlog() {
             fi
 
             unzip -o "${nginxStaticPath}html${randomNum}.zip" -d "${nginxStaticPath}" >/dev/null
-            rm -f "${nginxStaticPath}html${randomNum}.zip*"
+            rm -f "${nginxStaticPath}html${randomNum}.zip"
             echoContent green " ---> 添加伪装站点成功"
         fi
     else
         randomNum=$(randomNum 1 9)
         #        randomNum=$((RANDOM % 6 + 1))
-        rm -rf "${nginxStaticPath}*"
+        cleanNginxStaticDir
 
         if [[ "${release}" == "alpine" ]]; then
             wget -q -P "${nginxStaticPath}" "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/fodder/blog/unable/html${randomNum}.zip"
@@ -3987,7 +3996,7 @@ nginxBlog() {
         fi
 
         unzip -o "${nginxStaticPath}html${randomNum}.zip" -d "${nginxStaticPath}" >/dev/null
-        rm -f "${nginxStaticPath}html${randomNum}.zip*"
+        rm -f "${nginxStaticPath}html${randomNum}.zip"
         echoContent green " ---> 添加伪装站点成功"
     fi
 
@@ -8502,7 +8511,7 @@ updateNginxBlog() {
     fi
     if [[ "${selectInstallNginxBlogType}" =~ ^[1-9]$ ]]; then
         mkdir -p "${nginxStaticPath}"
-        rm -rf "${nginxStaticPath}*"
+        cleanNginxStaticDir
 
         if [[ "${release}" == "alpine" ]]; then
             wget -q -P "${nginxStaticPath}" "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/fodder/blog/unable/html${selectInstallNginxBlogType}.zip"
@@ -8511,7 +8520,7 @@ updateNginxBlog() {
         fi
 
         unzip -o "${nginxStaticPath}html${selectInstallNginxBlogType}.zip" -d "${nginxStaticPath}" >/dev/null
-        rm -f "${nginxStaticPath}html${selectInstallNginxBlogType}.zip*"
+        rm -f "${nginxStaticPath}html${selectInstallNginxBlogType}.zip"
         echoContent green " ---> 更换伪站成功"
     else
         echoContent red " ---> 选择错误，请重新选择"

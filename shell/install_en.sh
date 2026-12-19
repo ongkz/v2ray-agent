@@ -3908,6 +3908,15 @@ randomNum() {
         echo $((RANDOM % $2 + $1))
     fi
 }
+# Safely clean the managed static disguise site directory (never wipes arbitrary user webroots)
+cleanNginxStaticDir() {
+    local targetDir=${nginxStaticPath%/}
+    [[ -n "${targetDir}" && "${targetDir}" != "/" && "${targetDir}" == /*/* && -d "${targetDir}" ]] || return 0
+    if [[ "${targetDir}" == "/usr/share/nginx/html" || "${targetDir}" == "/etc/v2ray-agent/nginx/html" || -f "${targetDir}/check" ]]; then
+        find "${targetDir}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    fi
+}
+
 # Nginx disguise blog
 nginxBlog() {
     mkdir -p "${nginxStaticPath}"
@@ -3926,7 +3935,7 @@ nginxBlog() {
         fi
 
         if [[ "${nginxBlogInstallStatus}" == "y" ]]; then
-            rm -rf "${nginxStaticPath}*"
+            cleanNginxStaticDir
             #  randomNum=$((RANDOM % 6 + 1))
             randomNum=$(randomNum 1 9)
             if [[ "${release}" == "alpine" ]]; then
@@ -3936,13 +3945,13 @@ nginxBlog() {
             fi
 
             unzip -o "${nginxStaticPath}html${randomNum}.zip" -d "${nginxStaticPath}" >/dev/null
-            rm -f "${nginxStaticPath}html${randomNum}.zip*"
+            rm -f "${nginxStaticPath}html${randomNum}.zip"
             echoContent green " ---> Added fake site successfully"
         fi
     else
         randomNum=$(randomNum 1 9)
         #        randomNum=$((RANDOM % 6 + 1))
-        rm -rf "${nginxStaticPath}*"
+        cleanNginxStaticDir
 
         if [[ "${release}" == "alpine" ]]; then
             wget -q -P "${nginxStaticPath}" "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/fodder/blog/unable/html${randomNum}.zip"
@@ -3951,7 +3960,7 @@ nginxBlog() {
         fi
 
         unzip -o "${nginxStaticPath}html${randomNum}.zip" -d "${nginxStaticPath}" >/dev/null
-        rm -f "${nginxStaticPath}html${randomNum}.zip*"
+        rm -f "${nginxStaticPath}html${randomNum}.zip"
         echoContent green " ---> Added fake site successfully"
     fi
 
@@ -8458,7 +8467,7 @@ updateNginxBlog() {
     fi
     if [[ "${selectInstallNginxBlogType}" =~ ^[1-9]$ ]]; then
         mkdir -p "${nginxStaticPath}"
-        rm -rf "${nginxStaticPath}*"
+        cleanNginxStaticDir
 
         if [[ "${release}" == "alpine" ]]; then
             wget -q -P "${nginxStaticPath}" "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/fodder/blog/unable/html${selectInstallNginxBlogType}.zip"
@@ -8467,7 +8476,7 @@ updateNginxBlog() {
         fi
 
         unzip -o "${nginxStaticPath}html${selectInstallNginxBlogType}.zip" -d "${nginxStaticPath}" >/dev/null
-        rm -f "${nginxStaticPath}html${selectInstallNginxBlogType}.zip*"
+        rm -f "${nginxStaticPath}html${selectInstallNginxBlogType}.zip"
         echoContent green " ---> Pseudo site replaced successfully"
     else
         echoContent red " ---> Wrong selection, please select again"
@@ -14591,33 +14600,6 @@ realityScanner() {
         echoContent red " ---> Unable to read the correct IP"
     fi
 }
-# hysteriaadmin
-manageHysteria() {
-    echoContent skyBlue "\nProgress 1/1: Hysteria Management"
-    echoContent red "\n=============================================================="
-    local hysteria2Status=
-    if [[ -n "${singBoxConfigPath}" ]] && [[ -f "/etc/v2ray-agent/sing-box/conf/config/06_hysteria2_inbounds.json" ]]; then
-        echoContent yellow "1.Reinstall"
-        echoContent yellow "1.Reinstall"
-        echoContent yellow "3.core management"
-        echoContent yellow "4.View log"
-        hysteria2Status=true
-    else
-        echoContent yellow "1.Installation"
-        echoContent yellow "1.Installation"
-    fi
-
-    echoContent red "=============================================================="
-    read -r -p " Select :" installHysteria2Status
-    if [[ "${installHysteria2Status}" == "1" ]]; then
-        singBoxHysteria2Install
-    elif [[ "${installHysteria2Status}" == "2" && "${hysteria2Status}" == "true" ]]; then
-        unInstallSingBox hysteria2
-    elif [[ "${installHysteria2Status}" == "3" && "${hysteria2Status}" == "true" ]]; then
-        portHoppingMenu hysteria2
-    fi
-}
-
 #tuicadmin
 manageTuic() {
     echoContent skyBlue "\nProgress 1/1: Tuic Management"
@@ -14758,6 +14740,7 @@ menu() {
     fi
 
     echoContent yellow "2.Install in any combination"
+    echoContent yellow "3.One-click domain-free Reality"
     echoContent yellow "4.Hysteria2 Port Hopping"
     echoContent yellow "5.REALITY Management"
     echoContent yellow "6.Tuic Management"
@@ -14776,7 +14759,7 @@ menu() {
     echoContent yellow "17.Update script"
     echoContent yellow "18.Install BBR and DD scripts"
     echoContent skyBlue "-------------------------Script Management-------------------- --- ------"
-    echoContent yellow "19.View log"
+    echoContent yellow "20.Uninstall script"
     echoContent red "=============================================================="
     mkdirTools
     aliasInstall
