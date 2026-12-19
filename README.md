@@ -71,23 +71,6 @@ wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/ongkz
 vasmad
 ```
 
-## 文档和指南
-
-*   [SOCKS5 入站与分流出站：简明教程](https://www.v2ray-agent.com/archives/01a1b212-d16c-743c-a4b1-d6150a948bda)
-
-*   [八合一脚本从入门到精通](https://www.v2ray-agent.com/archives/1710141233)
-*   [脚本快速搭建教程](https://www.v2ray-agent.com/archives/1682491479771)
-*   [脚本使用注意事项](https://www.v2ray-agent.com/archives/1679931532764)
-*   [脚本异常处理](https://www.v2ray-agent.com/archives/1684115970026)
-*   [hysteria2 最新协议一键搭建](https://www.v2ray-agent.com/archives/1697162969693)
-
-## 社区与支持
-
-*   **Telegram:** [频道](https://t.me/v2rayAgentChannel) | [群组](https://t.me/technologyshare)
-*   **网站:** [官网](https://www.v2ray-agent.com/) | [备用](https://www.592083.xyz/)
-*   **反馈:** [提交 issue](https://github.com/ongkz/v2ray-agent/issues) | [上游仓库](https://github.com/mack-a/v2ray-agent)
-*   **X:** [链接](https://x.com/v2rayagent)
-
 ## 许可证
 
 本项基于 [mack-a/v2ray-agent](https://github.com/mack-a/v2ray-agent) 修改，继续根据 [AGPL-3.0 许可证](LICENSE) 授权.

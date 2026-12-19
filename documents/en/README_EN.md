@@ -64,21 +64,6 @@ wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/ongkz
 
 The Docker launcher supports Reality Vision, Reality XHTTP, or both modes. After installation, run `vasmad` to reopen its menu. See the [Docker Reality guide](https://www.v2ray-agent.com/archives/019e1b57-92b3-70ab-8919-cdf8c0bb4fe9).
 
-## Documentation and Guides
-
-*   [From Beginner to Master with the 8-in-1 Script](https://www.v2ray-agent.com/archives/1710141233)
-*   [Quick Script Setup Tutorial](https://www.v2ray-agent.com/archives/1682491479771)
-*   [Script Usage Precautions](https://www.v2ray-agent.com/archives/1679931532764)
-*   [Script Exception Handling](https://www.v2ray-agent.com/archives/1684115970026)
-*   [One-click setup of Hysteria2](https://www.v2ray-agent.com/archives/1697162969693)
-
-## Community & Support
-
-*   **Telegram:** [Channel](https://t.me/v2rayAgentChannel) | [Group](https://t.me/technologyshare)
-*   **Website:** [Official](https://www.v2ray-agent.com/) | [Backup](https://www.592083.xyz/)
-*   **Feedback:** [Submit an issue](https://github.com/ongkz/v2ray-agent/issues) | [Upstream](https://github.com/mack-a/v2ray-agent)
-*   **X:** [Link](https://x.com/v2rayagent)
-
 ## License
 
 Modified from [mack-a/v2ray-agent](https://github.com/mack-a/v2ray-agent) and licensed under the [AGPL-3.0 License](LICENSE).
