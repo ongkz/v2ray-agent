@@ -2497,25 +2497,7 @@ installTools() {
         fi
     fi
 
-    if [[ "${selectCustomInstallType}" == "7" ]]; then
-        echoContent green " ---> Detected services that do not depend on certificates, skip installation"
-    else
-        if [[ ! -d "$HOME/.acme.sh" ]] || [[ -d "$HOME/.acme.sh" && -z $(find "$HOME/.acme.sh/acme.sh") ]]; then
-            echoContent green " ---> Install acme.sh"
-            curl -s https://get.acme.sh | sh >/etc/v2ray-agent/tls/acme.log 2>&1
-
-            if [[ ! -d "$HOME/.acme.sh" ]] || [[ -z $(find "$HOME/.acme.sh/acme.sh") ]]; then
-                echoContent red "acme installation failed--->"
-                tail -n 100 /etc/v2ray-agent/tls/acme.log
-                echoContent yellow "Error troubleshooting:"
-                echoContent red "1.Failed to obtain Github files. Please wait for Github to recover and try again. The recovery progress can be viewed [https://www.githubstatus.com/]"
-                echoContent red "2.There is a bug in the acme.sh script, please check [https://github.com/acmesh-official/acme.sh] issues"
-                echoContent red "3.For pure IPv6 machines, please set up NAT64.You can execute the following command. If it still does not work after adding the following command, please try to change to another NAT64"
-                echoContent skyBlue "  sed -i \"1i\\\nameserver 2a00:1098:2b::1\\\nnameserver 2a00:1098:2c::1\\\nnameserver 2a01:4f8:c2c:123f::1\\\nnameserver 2a01:4f9:c010:3f02::1\" /etc/resolv.conf"
-                exit 0
-            fi
-        fi
-    fi
+    # acme.sh is installed lazily inside installTLS only when acme issuance is chosen.
 
 }
 # 开机启动
@@ -3351,80 +3333,520 @@ checkPort() {
     fi
 }
 
-# Install TLS
-installTLS() {
-    echoContent skyBlue "\nProgress$1/${totalProgress}: Apply for TLS certificate\n"
-    readAcmeTLS
-    local tlsDomain=${domain}
+installAcmeIfNeeded() {
+    mkdir -p /etc/v2ray-agent/tls
+    if [[ -x "$HOME/.acme.sh/acme.sh" || -f "$HOME/.acme.sh/acme.sh" ]]; then
+        return 0
+    fi
+    echoContent green " ---> Installing acme.sh on demand"
+    curl -s https://get.acme.sh | sh >/etc/v2ray-agent/tls/acme.log 2>&1
+    if [[ ! -f "$HOME/.acme.sh/acme.sh" ]]; then
+        echoContent red "acme installation failed--->"
+        tail -n 100 /etc/v2ray-agent/tls/acme.log
+        echoContent yellow "Error troubleshooting:"
+        echoContent red "1.Failed to obtain Github files. Please wait for Github to recover and try again. [https://www.githubstatus.com/]"
+        echoContent red "2.There is a bug in the acme.sh script, please check [https://github.com/acmesh-official/acme.sh] issues"
+        echoContent red "3.For pure IPv6 machines, please set up NAT64."
+        echoContent skyBlue "  sed -i \"1i\\\nameserver 2a00:1098:2b::1\\\nnameserver 2a00:1098:2c::1\\\nnameserver 2a01:4f8:c2c:123f::1\\\nnameserver 2a01:4f9:c010:3f02::1\" /etc/resolv.conf"
+        return 1
+    fi
+    return 0
+}
 
-    # 安装tls
-    if [[ -f "/etc/v2ray-agent/tls/${tlsDomain}.crt" && -f "/etc/v2ray-agent/tls/${tlsDomain}.key" && -n $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]] || [[ -d "$HOME/.acme.sh/${tlsDomain}_ecc" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.key" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" ]] || [[ "${installedDNSAPIStatus}" == "true" ]]; then
-        echoContent green " ---> Certificate detected"
-        renewalTLS
+certPairSha256() {
+    local certFile=$1 keyFile=$2
+    [[ -r "${certFile}" && -r "${keyFile}" ]] || return 1
+    { cat "${certFile}"; printf '\n---KEY---\n'; cat "${keyFile}"; } | openssl sha256 2>/dev/null | awk '{print $NF}'
+}
 
-        if [[ -z $(find /etc/v2ray-agent/tls/ -name "${tlsDomain}.crt") ]] || [[ -z $(find /etc/v2ray-agent/tls/ -name "${tlsDomain}.key") ]] || [[ -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]]; then
-            if [[ "${installedDNSAPIStatus}" == "true" ]]; then
-                sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-            else
-                sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${tlsDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-            fi
+writeCertMeta() {
+    local targetDomain=$1 mode=$2 certSrc=$3 keySrc=$4 pairSha=$5
+    mkdir -p /etc/v2ray-agent/tls
+    cat <<EOF >"/etc/v2ray-agent/tls/${targetDomain}.meta"
+CERT_MODE=${mode}
+CERT_SOURCE=${certSrc}
+KEY_SOURCE=${keySrc}
+CERT_PAIR_SHA256=${pairSha}
+EOF
+}
 
-        else
-            if [[ -d "$HOME/.acme.sh/${tlsDomain}_ecc" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.key" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" ]] || [[ "${installedDNSAPIStatus}" == "true" ]]; then
-                if [[ -z "${lastInstallationConfig}" ]]; then
-                    echoContent yellow " ---> If the certificate has not expired or is customized, please select [n]\n"
-                    read -r -p "Reinstall? [y/n]:" reInstallStatus
-                    if [[ "${reInstallStatus}" == "y" ]]; then
-                        rm -rf /etc/v2ray-agent/tls/*
-                        installTLS "$1"
-                    fi
+readCertMeta() {
+    local targetDomain=$1
+    certMetaMode=
+    certMetaSource=
+    certMetaKeySource=
+    certMetaPairSha=
+    local metaFile="/etc/v2ray-agent/tls/${targetDomain}.meta"
+    [[ -f "${metaFile}" ]] || return 1
+    local k v
+    while IFS='=' read -r k v; do
+        [[ -z "${k}" || "${k}" == \#* ]] && continue
+        case "${k}" in
+        CERT_MODE) certMetaMode=${v} ;;
+        CERT_SOURCE) certMetaSource=${v} ;;
+        KEY_SOURCE) certMetaKeySource=${v} ;;
+        CERT_PAIR_SHA256) certMetaPairSha=${v} ;;
+        esac
+    done <"${metaFile}"
+    return 0
+}
+
+extractCertDomains() {
+    local certFile=$1
+    local sans
+    sans=$(openssl x509 -in "${certFile}" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | sed -nE 's/^[[:space:]]*DNS://p' | tr '[:upper:]' '[:lower:]' | sed 's/[[:space:]]*$//' | awk '!seen[$0]++')
+    if [[ -n "${sans}" ]]; then
+        printf '%s\n' "${sans}"
+        return 0
+    fi
+    local cn
+    cn=$(openssl x509 -in "${certFile}" -noout -subject -nameopt RFC2253 2>/dev/null | sed -nE 's/^.*CN=([^,\/]+).*$/\1/p' | tr '[:upper:]' '[:lower:]' | head -n 1)
+    [[ -n "${cn}" ]] && printf '%s\n' "${cn}"
+}
+
+certMatchesDomain() {
+    local certFile=$1 targetDomain=$2
+    [[ -n "${targetDomain}" ]] || return 1
+    local td=${targetDomain,,}
+    local d suffix
+    while IFS= read -r d; do
+        [[ -n "${d}" ]] || continue
+        if [[ "${d}" == "${td}" ]]; then
+            return 0
+        fi
+        if [[ "${d}" == \*.* ]]; then
+            suffix=${d#\*}
+            if [[ "${td}" == *"${suffix}" && "${td}" != "${suffix#.}" ]]; then
+                local prefix=${td%"${suffix}"}
+                if [[ -n "${prefix}" && "${prefix}" != *.* ]]; then
+                    return 0
                 fi
             fi
         fi
+    done < <(extractCertDomains "${certFile}")
+    return 1
+}
 
-    elif [[ -d "$HOME/.acme.sh" ]] && [[ ! -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" || ! -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.key" ]]; then
-        switchDNSAPI
-        if [[ -z "${dnsAPIType}" ]]; then
-            echoContent yellow "\n ---> Do not use API request a certificate "
-            echoContent green " ---> Install TLS certificate, need to rely on port 80"
-            allowPort 80
-        fi
-
-        switchSSLType
-        customSSLEmail
-        selectAcmeInstallSSL
-
-        if [[ "${installedDNSAPIStatus}" == "true" ]]; then
-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-        else
-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${tlsDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-        fi
-
-        if [[ ! -f "/etc/v2ray-agent/tls/${tlsDomain}.crt" || ! -f "/etc/v2ray-agent/tls/${tlsDomain}.key" ]] || [[ -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.key") || -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]]; then
-            tail -n 10 /etc/v2ray-agent/tls/acme.log
-            if [[ ${installTLSCount} == "1" ]]; then
-                echoContent red " ---> TLS installation failed, please check the acme log"
-                exit 0
-            fi
-
-            installTLSCount=1
-            echo
-
-            if tail -n 10 /etc/v2ray-agent/tls/acme.log | grep -q "Could not validate email address as valid"; then
-                echoContent red " ---> The email cannot pass SSL vendor verification, please re-enter"
-                echo
-                customSSLEmail "validate email"
-                installTLS "$1"
-            else
-                installTLS "$1"
-            fi
-        fi
-
-        echoContent green " ---> TLS generated successfully"
-    else
-        echoContent yellow " ---> acme.sh is not installed"
-        exit 0
+validateCertKeyPair() {
+    local certFile=$1 keyFile=$2
+    certValidationError=
+    if [[ ! -f "${certFile}" || ! -r "${certFile}" || ! -s "${certFile}" ]]; then
+        certValidationError="Certificate file missing, unreadable, or empty: ${certFile}"
+        return 1
     fi
+    if [[ ! -f "${keyFile}" || ! -r "${keyFile}" || ! -s "${keyFile}" ]]; then
+        certValidationError="Private key file missing, unreadable, or empty: ${keyFile}"
+        return 1
+    fi
+    if grep -q "BEGIN ENCRYPTED PRIVATE KEY" "${keyFile}" 2>/dev/null || grep -q "Proc-Type: 4,ENCRYPTED" "${keyFile}" 2>/dev/null; then
+        certValidationError="Encrypted private keys are not supported: ${keyFile}"
+        return 1
+    fi
+    if ! openssl x509 -in "${certFile}" -noout </dev/null >/dev/null 2>&1; then
+        certValidationError="Invalid X.509 PEM certificate: ${certFile}"
+        return 1
+    fi
+    local certPubSha keyPubSha
+    certPubSha=$(openssl x509 -in "${certFile}" -pubkey -noout </dev/null 2>/dev/null | openssl sha256 2>/dev/null | awk '{print $NF}')
+    keyPubSha=$(openssl pkey -in "${keyFile}" -pubout </dev/null 2>/dev/null | openssl sha256 2>/dev/null | awk '{print $NF}')
+    if [[ -z "${certPubSha}" || -z "${keyPubSha}" ]]; then
+        certValidationError="Failed to extract public key from certificate or private key"
+        return 1
+    fi
+    if [[ "${certPubSha}" != "${keyPubSha}" ]]; then
+        certValidationError="Certificate and private key public keys do not match (possible mid-transfer overwrite or mismatch)"
+        return 1
+    fi
+    return 0
+}
+
+getCertInfoFields() {
+    local certFile=$1
+    local notAfter expiryTime now remainingSec remainingDays expired=0 notAfterFmt chainCount domainsCsv
+    notAfter=$(openssl x509 -in "${certFile}" -noout -enddate </dev/null 2>/dev/null) || return 1
+    notAfter=${notAfter#notAfter=}
+    expiryTime=$(date +%s -d "${notAfter}" 2>/dev/null) || return 1
+    now=$(date +%s)
+    remainingSec=$((expiryTime - now))
+    if ((remainingSec <= 0)); then
+        remainingDays=0
+        expired=1
+    else
+        remainingDays=$(((remainingSec + 86399) / 86400))
+    fi
+    notAfterFmt=$(date -d @"${expiryTime}" +"%F %H:%M:%S" 2>/dev/null || printf '%s' "${notAfter}")
+    chainCount=$(grep -c "BEGIN CERTIFICATE" "${certFile}" 2>/dev/null || echo 1)
+    domainsCsv=$(extractCertDomains "${certFile}" | paste -sd ',' -)
+    printf '%s\t%s\t%s\t%s\t%s\n' "${expired}" "${remainingDays}" "${notAfterFmt}" "${chainCount}" "${domainsCsv:-unknown}"
+}
+
+bindExternalCertificate() {
+    local targetDomain=$1 certPath=$2 keyPath=$3 allowSwitchDomain=${4:-true}
+    if ! validateCertKeyPair "${certPath}" "${keyPath}"; then
+        echoContent red " ---> Certificate validation failed: ${certValidationError}"
+        return 1
+    fi
+
+    local info expired remainingDays notAfterFmt chainCount domainsCsv
+    info=$(getCertInfoFields "${certPath}") || {
+        echoContent red " ---> Unable to read certificate metadata: ${certPath}"
+        return 1
+    }
+    IFS=$'\t' read -r expired remainingDays notAfterFmt chainCount domainsCsv <<<"${info}"
+
+    if ((expired == 1)); then
+        echoContent red " ---> Warning: this certificate expired at ${notAfterFmt}!"
+        read -r -p "Bind expired certificate anyway? [y/n]:" forceExpired
+        [[ "${forceExpired}" == "y" ]] || return 1
+    fi
+
+    if ((chainCount < 2)); then
+        echoContent yellow " ---> Notice: this file contains only 1 leaf certificate (not a fullchain); fullchain is recommended."
+    fi
+
+    if [[ -n "${targetDomain}" ]] && ! certMatchesDomain "${certPath}" "${targetDomain}"; then
+        echoContent yellow " ---> Warning: domain [${targetDomain}] does not match certificate domains [${domainsCsv}]"
+        if [[ "${allowSwitchDomain}" == true ]]; then
+            local firstCertDomain
+            firstCertDomain=$(printf '%s\n' "${domainsCsv}" | tr ',' '\n' | grep -v '^\*\.' | head -n 1)
+            echoContent yellow "  1. Bind anyway using current domain [${targetDomain}]"
+            if [[ -n "${firstCertDomain}" ]]; then
+                echoContent yellow "  2. Switch installation domain to [${firstCertDomain}]"
+            fi
+            echoContent yellow "  3. Cancel and re-select"
+            local mismatchAction
+            read -r -p "Please select [default 3]:" mismatchAction
+            case "${mismatchAction}" in
+            1) ;;
+            2)
+                if [[ -n "${firstCertDomain}" ]]; then
+                    targetDomain=${firstCertDomain}
+                    domain=${firstCertDomain}
+                    dnsTLSDomain=$(echo "${domain}" | awk -F "." '{$1="";print $0}' | sed 's/^[[:space:]]*//' | sed 's/ /./g')
+                    echoContent green " ---> Domain switched to: ${domain}"
+                else
+                    return 1
+                fi
+                ;;
+            *) return 1 ;;
+            esac
+        else
+            read -r -p "Domain mismatch; bind anyway? [y/n]:" forceMismatch
+            [[ "${forceMismatch}" == "y" ]] || return 1
+        fi
+    fi
+
+    mkdir -p /etc/v2ray-agent/tls || return 1
+    ln -sfn "${certPath}" "/etc/v2ray-agent/tls/${targetDomain}.crt" || return 1
+    ln -sfn "${keyPath}" "/etc/v2ray-agent/tls/${targetDomain}.key" || return 1
+
+    local pairSha
+    pairSha=$(certPairSha256 "/etc/v2ray-agent/tls/${targetDomain}.crt" "/etc/v2ray-agent/tls/${targetDomain}.key") || return 1
+    writeCertMeta "${targetDomain}" "external" "${certPath}" "${keyPath}" "${pairSha}"
+    syncNginxRuntimeCerts "${targetDomain}" || return 1
+
+    echoContent green " ---> External certificate bound via symlinks (tracks remote certd updates automatically)"
+    echoContent skyBlue " ---> Domain: ${targetDomain} | SAN/CN: ${domainsCsv} | Remaining: ${remainingDays} days (Expires: ${notAfterFmt})"
+    echoContent skyBlue " ---> CRT symlink: /etc/v2ray-agent/tls/${targetDomain}.crt -> ${certPath}"
+    echoContent skyBlue " ---> KEY symlink: /etc/v2ray-agent/tls/${targetDomain}.key -> ${keyPath}"
+    echoContent yellow " ---> [Remote certd SSH hook]: /bin/bash /etc/v2ray-agent/install.sh ReloadTLS"
+    return 0
+}
+
+scanAndSelectExistingCertificate() {
+    local targetDomain=$1 allowSwitchDomain=${2:-true}
+    local scanInput
+    while true; do
+        echo
+        read -r -p "Enter directories to scan [comma/space separated, Enter for /root and /home]:" scanInput || return 1
+        local -a scanDirs=()
+        if [[ -z "${scanInput//[[:space:]]/}" ]]; then
+            [[ -d /root ]] && scanDirs+=(/root)
+            [[ -d /home ]] && scanDirs+=(/home)
+        else
+            local normalizedInput=${scanInput//,/ }
+            local d
+            for d in ${normalizedInput}; do
+                [[ -d "${d}" ]] && scanDirs+=("${d}") || echoContent yellow " ---> Skipping non-existent directory: ${d}"
+            done
+        fi
+
+        if ((${#scanDirs[@]} == 0)); then
+            echoContent red " ---> No valid scan directories found"
+            read -r -p "Enter another scan directory? [y/n]:" retryDir
+            [[ "${retryDir}" == "y" ]] && continue || return 1
+        fi
+
+        echoContent skyBlue " ---> Scanning and pairing certificates via OpenSSL public key (${scanDirs[*]})..."
+
+        local -A keyByPub=()
+        local -A keyByDirPub=()
+        local -a certCandidates=()
+        local encryptedCount=0
+        local f fSize pubSha dirPath
+
+        while IFS= read -r -d '' f; do
+            [[ -f "${f}" && -r "${f}" && -s "${f}" ]] || continue
+            fSize=$(wc -c <"${f}" 2>/dev/null || echo 999999)
+            ((fSize > 524288)) && continue
+
+            if grep -q "BEGIN ENCRYPTED PRIVATE KEY" "${f}" 2>/dev/null || grep -q "Proc-Type: 4,ENCRYPTED" "${f}" 2>/dev/null; then
+                encryptedCount=$((encryptedCount + 1))
+                continue
+            fi
+
+            if grep -qE "BEGIN (EC |RSA |DSA )?PRIVATE KEY" "${f}" 2>/dev/null; then
+                pubSha=$(openssl pkey -in "${f}" -pubout </dev/null 2>/dev/null | openssl sha256 2>/dev/null | awk '{print $NF}')
+                if [[ -n "${pubSha}" ]]; then
+                    dirPath=$(dirname "${f}")
+                    keyByDirPub["${dirPath}|${pubSha}"]="${f}"
+                    [[ -z "${keyByPub[${pubSha}]:-}" ]] && keyByPub["${pubSha}"]="${f}"
+                fi
+            fi
+
+            if grep -q "BEGIN CERTIFICATE" "${f}" 2>/dev/null; then
+                certCandidates+=("${f}")
+            fi
+        done < <(
+            find "${scanDirs[@]}" -maxdepth 6 \
+                \( -type d \( -name .ssh -o -name .gnupg -o -name .git -o -name node_modules -o -name .cache -o -name .venv -o -name venv -o -name .npm -o -name .cargo -o -name Trash \) -prune \) \
+                -o \( \( -type f -o -type l \) \( -iname '*.crt' -o -iname '*.cer' -o -iname '*.pem' -o -iname '*.key' -o -iname '*.fullchain' \) -print0 \) 2>/dev/null
+        )
+
+        local -A bestCertByGroup=()
+        local -A bestKeyByGroup=()
+        local -A bestScoreByGroup=()
+        local matchedKey cInfo cExp cDays cEnd cChain cDomains score groupKey
+        for f in "${certCandidates[@]}"; do
+            pubSha=$(openssl x509 -in "${f}" -pubkey -noout </dev/null 2>/dev/null | openssl sha256 2>/dev/null | awk '{print $NF}')
+            [[ -n "${pubSha}" ]] || continue
+            dirPath=$(dirname "${f}")
+            matchedKey=${keyByDirPub["${dirPath}|${pubSha}"]:-${keyByPub["${pubSha}"]:-}}
+            [[ -n "${matchedKey}" ]] || continue
+
+            cInfo=$(getCertInfoFields "${f}") || continue
+            IFS=$'\t' read -r cExp cDays cEnd cChain cDomains <<<"${cInfo}"
+            score=$((cChain * 10))
+            [[ "${f,,}" == *fullchain* ]] && score=$((score + 5))
+            groupKey="${dirPath}|${pubSha}"
+            if [[ -z "${bestScoreByGroup[${groupKey}]:-}" ]] || ((score > bestScoreByGroup[${groupKey}])); then
+                bestScoreByGroup["${groupKey}"]=${score}
+                bestCertByGroup["${groupKey}"]="${f}"
+                bestKeyByGroup["${groupKey}"]="${matchedKey}"
+            fi
+        done
+
+        local -a tier1=() tier2=() tier3=() ordered=()
+        local k crtPath keyPath
+        for k in "${!bestCertByGroup[@]}"; do
+            crtPath=${bestCertByGroup[${k}]}
+            keyPath=${bestKeyByGroup[${k}]}
+            cInfo=$(getCertInfoFields "${crtPath}") || continue
+            IFS=$'\t' read -r cExp cDays cEnd cChain cDomains <<<"${cInfo}"
+            if ((cExp == 1)); then
+                tier3+=("${crtPath}"$'\t'"${keyPath}"$'\t'"${cExp}"$'\t'"${cDays}"$'\t'"${cEnd}"$'\t'"${cChain}"$'\t'"${cDomains}"$'\t'"Expired")
+            elif [[ -n "${targetDomain}" ]] && certMatchesDomain "${crtPath}" "${targetDomain}"; then
+                tier1+=("${crtPath}"$'\t'"${keyPath}"$'\t'"${cExp}"$'\t'"${cDays}"$'\t'"${cEnd}"$'\t'"${cChain}"$'\t'"${cDomains}"$'\t'"Matched")
+            else
+                tier2+=("${crtPath}"$'\t'"${keyPath}"$'\t'"${cExp}"$'\t'"${cDays}"$'\t'"${cEnd}"$'\t'"${cChain}"$'\t'"${cDomains}"$'\t'"Other")
+            fi
+        done
+        ordered=("${tier1[@]}" "${tier2[@]}" "${tier3[@]}")
+
+        if ((encryptedCount > 0)); then
+            echoContent yellow " ---> Skipped ${encryptedCount} encrypted private key file(s)"
+        fi
+
+        if ((${#ordered[@]} == 0)); then
+            echoContent yellow " ---> No matching certificate/key pairs found under [${scanDirs[*]}]"
+            echoContent yellow "  1. Scan another directory"
+            echoContent yellow "  2. Enter certificate and key paths manually"
+            echoContent yellow "  3. Back"
+            local emptyAction
+            read -r -p "Please select [default 1]:" emptyAction
+            case "${emptyAction:-1}" in
+            1) continue ;;
+            2) promptManualExistingCertificate "${targetDomain}" "${allowSwitchDomain}" && return 0 || continue ;;
+            *) return 1 ;;
+            esac
+        fi
+
+        echoContent skyBlue "\n===================== Discovered Certificates ====================="
+        local idx tag chainLabel
+        for idx in "${!ordered[@]}"; do
+            IFS=$'\t' read -r crtPath keyPath cExp cDays cEnd cChain cDomains tag <<<"${ordered[idx]}"
+            chainLabel="Fullchain(${cChain})"
+            ((cChain < 2)) && chainLabel="Leaf-only"
+            if [[ "${tag}" == "Matched" ]]; then
+                echoContent green "$((idx + 1)). [${tag}] ${cDomains} | ${cDays}d left | ${chainLabel}"
+            elif [[ "${tag}" == "Expired" ]]; then
+                echoContent red "$((idx + 1)). [${tag}] ${cDomains} | Expired ${cEnd} | ${chainLabel}"
+            else
+                echoContent yellow "$((idx + 1)). [${tag}] ${cDomains} | ${cDays}d left | ${chainLabel}"
+            fi
+            echoContent gray "    CRT: ${crtPath}"
+            echoContent gray "    KEY: ${keyPath}"
+        done
+        echoContent skyBlue "==================================================================="
+        echoContent yellow "Enter number to bind | r.rescan directory | m.manual path | q.back"
+        local pick
+        read -r -p "Select:" pick
+        case "${pick}" in
+        r | R) continue ;;
+        m | M) promptManualExistingCertificate "${targetDomain}" "${allowSwitchDomain}" && return 0 || continue ;;
+        q | Q | '') return 1 ;;
+        *)
+            if [[ "${pick}" =~ ^[0-9]+$ ]] && ((pick >= 1 && pick <= ${#ordered[@]})); then
+                IFS=$'\t' read -r crtPath keyPath cExp cDays cEnd cChain cDomains tag <<<"${ordered[pick - 1]}"
+                if bindExternalCertificate "${targetDomain}" "${crtPath}" "${keyPath}" "${allowSwitchDomain}"; then
+                    return 0
+                fi
+            else
+                echoContent red " ---> Invalid selection"
+            fi
+            ;;
+        esac
+    done
+}
+
+promptManualExistingCertificate() {
+    local targetDomain=$1 allowSwitchDomain=${2:-true}
+    local certPath keyPath
+    echo
+    read -r -p "Enter absolute path to certificate (.crt / .pem / .cer):" certPath
+    read -r -p "Enter absolute path to private key (.key / .pem, Enter if combined):" keyPath
+    [[ -z "${keyPath}" ]] && keyPath=${certPath}
+    bindExternalCertificate "${targetDomain}" "${certPath}" "${keyPath}" "${allowSwitchDomain}"
+}
+
+issueTLSWithAcme() {
+    local step=$1
+    local tlsDomain=${domain}
+    installAcmeIfNeeded || return 1
+
+    dnsAPIType=
+    switchDNSAPI
+    if [[ -z "${dnsAPIType}" ]]; then
+        echoContent yellow "\n ---> Not using DNS API to request certificate"
+        echoContent green " ---> Standalone TLS issuance requires port 80"
+        local occ80=
+        if occ80=$(isPortInUseByOther 80 "nginx"); then
+            echoContent red " ---> Port 80 is currently occupied by [${occ80}]; acme.sh --standalone cannot bind port 80!"
+            echoContent yellow " ---> Recommend using an existing certificate (e.g. certd) or DNS API instead"
+            read -r -p "Attempt standalone port-80 issuance anyway? [y/n]:" forcePort80
+            [[ "${forcePort80}" == "y" ]] || return 1
+        elif [[ "${nginxRuntime:-host}" == "host" ]] && isNginxRunning; then
+            echoContent yellow " ---> Temporarily stopping host Nginx to free port 80 for issuance"
+            handleNginx stop || return 1
+        fi
+        allowPort 80
+    fi
+
+    switchSSLType
+    customSSLEmail
+    selectAcmeInstallSSL
+
+    if [[ "${installedDNSAPIStatus}" == "true" ]]; then
+        sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
+    else
+        sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${tlsDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
+    fi
+
+    if [[ ! -f "/etc/v2ray-agent/tls/${tlsDomain}.crt" || ! -f "/etc/v2ray-agent/tls/${tlsDomain}.key" ]] || [[ -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.key") || -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]]; then
+        tail -n 10 /etc/v2ray-agent/tls/acme.log
+        if [[ ${installTLSCount} == "1" ]]; then
+            echoContent red " ---> TLS installation failed, please check the acme log"
+            return 1
+        fi
+        installTLSCount=1
+        echo
+        if tail -n 10 /etc/v2ray-agent/tls/acme.log | grep -q "Could not validate email address as valid"; then
+            echoContent red " ---> The email cannot pass SSL vendor verification, please re-enter"
+            echo
+            customSSLEmail "validate email"
+        fi
+        issueTLSWithAcme "${step}"
+        return $?
+    fi
+
+    local pairSha
+    pairSha=$(certPairSha256 "/etc/v2ray-agent/tls/${tlsDomain}.crt" "/etc/v2ray-agent/tls/${tlsDomain}.key" || true)
+    writeCertMeta "${tlsDomain}" "acme" "/etc/v2ray-agent/tls/${tlsDomain}.crt" "/etc/v2ray-agent/tls/${tlsDomain}.key" "${pairSha}"
+    syncNginxRuntimeCerts "${tlsDomain}" || return 1
+    echoContent green " ---> TLS generated successfully"
+    return 0
+}
+
+# Install/bind TLS certificate (reuse existing / scan /root & /home or custom dir / manual path / acme.sh)
+installTLS() {
+    echoContent skyBlue "\nProgress $1/${totalProgress}: Configure TLS certificate\n"
+    mkdir -p /etc/v2ray-agent/tls
+    readAcmeTLS
+    local tlsDomain=${domain}
+    local existingCrt="/etc/v2ray-agent/tls/${tlsDomain}.crt"
+    local existingKey="/etc/v2ray-agent/tls/${tlsDomain}.key"
+
+    if [[ -f "${existingCrt}" && -f "${existingKey}" ]] && validateCertKeyPair "${existingCrt}" "${existingKey}"; then
+        local info exp days endFmt chain domainsCsv modeLabel="Local file"
+        info=$(getCertInfoFields "${existingCrt}" || true)
+        IFS=$'\t' read -r exp days endFmt chain domainsCsv <<<"${info}"
+        if readCertMeta "${tlsDomain}" && [[ "${certMetaMode}" == "external" ]]; then
+            modeLabel="External symlink (${certMetaSource})"
+        elif [[ -L "${existingCrt}" ]]; then
+            modeLabel="External symlink ($(readlink -f "${existingCrt}" 2>/dev/null))"
+        elif [[ -s "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" || "${installedDNSAPIStatus}" == "true" ]]; then
+            modeLabel="acme.sh"
+        fi
+
+        if [[ -n "${lastInstallationConfig}" ]]; then
+            syncNginxRuntimeCerts "${tlsDomain}" || return 1
+            echoContent green " ---> Reusing valid certificate (${modeLabel}, ${days:-?}d left)"
+            return 0
+        fi
+
+        echoContent green " ---> Valid certificate detected for ${tlsDomain}:"
+        echoContent skyBlue "      Source: ${modeLabel}"
+        echoContent skyBlue "      Domains: ${domainsCsv:-${tlsDomain}} | Remaining: ${days:-?}d (Expires: ${endFmt:-unknown})"
+        echoContent yellow "  1. Keep using current certificate [default]"
+        echoContent yellow "  2. Change certificate source (scan existing / manual path / acme.sh)"
+        local keepChoice
+        read -r -p "Select [Enter for 1]:" keepChoice
+        if [[ -z "${keepChoice}" || "${keepChoice}" == "1" ]]; then
+            syncNginxRuntimeCerts "${tlsDomain}" || return 1
+            return 0
+        fi
+    fi
+
+    while true; do
+        echoContent skyBlue "\n===================== Select TLS Certificate Source ====================="
+        echoContent yellow "1. Scan local existing certificates (default /root & /home, supports custom path) [Recommended for certd]"
+        echoContent yellow "2. Enter existing certificate and private key paths manually"
+        echoContent yellow "3. Issue automatically via acme.sh (DNS API / port 80)"
+        echoContent skyBlue "========================================================================="
+        local certSourceChoice
+        read -r -p "Select [default 1]:" certSourceChoice || return 1
+        certSourceChoice=${certSourceChoice:-1}
+        case "${certSourceChoice}" in
+        1)
+            if scanAndSelectExistingCertificate "${domain}" true; then
+                return 0
+            fi
+            ;;
+        2)
+            if promptManualExistingCertificate "${domain}" true; then
+                return 0
+            fi
+            ;;
+        3)
+            if issueTLSWithAcme "$1"; then
+                return 0
+            fi
+            ;;
+        *)
+            echoContent red " ---> Invalid selection"
+            ;;
+        esac
+    done
 }
 
 #Initialize random string
@@ -3763,41 +4185,104 @@ installCronUpdateGeo() {
     fi
 }
 
-# Update certificate
+# Update/reload certificate (external certd safe reload + acme.sh DNS API zero-downtime + standalone selective Nginx restore)
 renewalTLS() {
     if [[ "${currentInstallProtocolType}" == ",20," ]]; then
         echoContent yellow " ---> Only SOCKS5 inbound is installed; use the SOCKS5 inbound menu"
         return 1
     fi
 
-    if [[ -n $1 ]]; then
-        echoContent skyBlue "\nProgress$1/1: Update certificate"
+    if [[ -n $1 && "$1" != "reload" ]]; then
+        echoContent skyBlue "\nProgress $1/1: Update / reload certificate"
     fi
     local domain=${currentHost}
     if [[ -z "${currentHost}" && -n "${tlsDomain}" ]]; then
         domain=${tlsDomain}
     fi
+    if [[ -z "${domain}" ]]; then
+        echoContent red " ---> No configured domain detected, skipping certificate check"
+        return 1
+    fi
     readAcmeTLS
 
+    local certPath="/etc/v2ray-agent/tls/${domain}.crt"
+    local keyPath="/etc/v2ray-agent/tls/${domain}.key"
+
     local acmeCertPath=
+    local acmeConfPath=
     local acmeInstallDomain="${domain}"
     if [[ -s "$HOME/.acme.sh/${domain}_ecc/${domain}.cer" && -s "$HOME/.acme.sh/${domain}_ecc/${domain}.key" ]]; then
         acmeCertPath="$HOME/.acme.sh/${domain}_ecc/${domain}.cer"
+        acmeConfPath="$HOME/.acme.sh/${domain}_ecc/${domain}.conf"
     elif [[ "${installedDNSAPIStatus}" == "true" ]]; then
         acmeCertPath=$(compgen -G "$HOME/.acme.sh/*${dnsTLSDomain}_ecc/*${dnsTLSDomain}.cer" | head -n 1)
+        acmeConfPath="${acmeCertPath%.cer}.conf"
         acmeInstallDomain="*.${dnsTLSDomain}"
     fi
 
-    if [[ -z "${acmeCertPath}" || ! -s "${acmeCertPath}" ]]; then
-        if [[ -s "/etc/v2ray-agent/tls/${domain}.crt" && -s "/etc/v2ray-agent/tls/${domain}.key" ]]; then
-            echoContent yellow " ---> A custom certificate was detected, cannot execute renew operation."
-        else
-            echoContent red " ---> Not installed"
+    local isExternalCert=false
+    if readCertMeta "${domain}" && [[ "${certMetaMode}" == "external" ]]; then
+        isExternalCert=true
+    elif [[ -L "${certPath}" || -z "${acmeCertPath}" || ! -s "${acmeCertPath}" ]]; then
+        if [[ -e "${certPath}" || -L "${certPath}" ]]; then
+            isExternalCert=true
         fi
+    fi
+
+    if [[ "${isExternalCert}" == true ]]; then
+        if ! validateCertKeyPair "${certPath}" "${keyPath}"; then
+            echoContent red " ---> External certificate validation failed; refusing to reload: ${certValidationError}"
+            return 1
+        fi
+
+        local info expired remainingDays notAfterFmt chainCount domainsCsv
+        info=$(getCertInfoFields "${certPath}") || {
+            echoContent red " ---> Unable to read external certificate expiration time"
+            return 1
+        }
+        IFS=$'\t' read -r expired remainingDays notAfterFmt chainCount domainsCsv <<<"${info}"
+        local tlsStatus=${remainingDays}
+        ((expired == 1)) && tlsStatus="Expired"
+
+        echoContent skyBlue " ---> Certificate mode: External managed (certd / custom)"
+        echoContent skyBlue " ---> Certificate check date:$(date "+%F %H:%M:%S")"
+        echoContent skyBlue " ---> Certificate expiration time:${notAfterFmt}"
+        echoContent skyBlue " ---> Certificate days remaining:${tlsStatus}"
+
+        local currentSha
+        currentSha=$(certPairSha256 "${certPath}" "${keyPath}") || {
+            echoContent red " ---> Failed to compute external certificate fingerprint"
+            return 1
+        }
+
+        if [[ -n "${certMetaPairSha}" && "${currentSha}" == "${certMetaPairSha}" ]]; then
+            if ((expired == 1 || remainingDays <= sslRenewalThresholdDays)); then
+                echoContent yellow " ---> Warning: external certificate is expiring soon or expired (${tlsStatus}); check remote certd deployment"
+            else
+                echoContent green " ---> External certificate unchanged and valid; no reload needed"
+            fi
+            return 0
+        fi
+
+        echoContent green " ---> External certificate updated and validated; syncing and reloading services"
+        syncNginxRuntimeCerts "${domain}" || return 1
+        reloadCore || return 1
+        if hasManagedNginxConfig && isNginxRunning; then
+            handleNginx reload || return 1
+        fi
+        local srcCrt srcKey
+        srcCrt=${certMetaSource:-$(readlink "${certPath}" 2>/dev/null || echo "${certPath}")}
+        srcKey=${certMetaKeySource:-$(readlink "${keyPath}" 2>/dev/null || echo "${keyPath}")}
+        writeCertMeta "${domain}" "external" "${srcCrt}" "${srcKey}" "${currentSha}"
+        echoContent green " ---> External certificate reloaded successfully (New expiry: ${notAfterFmt})"
         return 0
     fi
 
-    local certPath="/etc/v2ray-agent/tls/${domain}.crt"
+    if [[ -z "${acmeCertPath}" || ! -s "${acmeCertPath}" ]]; then
+        echoContent red " ---> Not installed"
+        return 0
+    fi
+
     if [[ ! -s "${certPath}" ]]; then
         certPath=${acmeCertPath}
     fi
@@ -3841,12 +4326,25 @@ renewalTLS() {
     fi
 
     echoContent yellow " ---> Certificate is within the ${sslRenewalThresholdDays}-day renewal window, starting renewal"
-    handleNginx stop || return 1
+    local acmeUsesDNS=false
+    if [[ "${installedDNSAPIStatus}" == "true" ]] || { [[ -f "${acmeConfPath}" ]] && grep -qE "^Le_Webroot='?dns_" "${acmeConfPath}"; }; then
+        acmeUsesDNS=true
+    fi
 
-    if [[ "${coreInstallType}" == "1" ]]; then
-        handleXray stop
-    elif [[ "${coreInstallType}" == "2" ]]; then
-        handleSingBox stop
+    local nginxWasRunning=false
+    local stoppedCoreForStandalone=false
+    if [[ "${acmeUsesDNS}" == false ]]; then
+        if [[ "${nginxRuntime:-host}" == "host" || "${nginxRuntime:-host}" == "docker-managed" ]] && isNginxRunning; then
+            nginxWasRunning=true
+            handleNginx stop || return 1
+        fi
+        if [[ "${coreInstallType}" == "1" ]]; then
+            handleXray stop
+            stoppedCoreForStandalone=true
+        elif [[ "${coreInstallType}" == "2" ]]; then
+            handleSingBox stop
+            stoppedCoreForStandalone=true
+        fi
     fi
 
     local renewalSuccess=false
@@ -3865,18 +4363,121 @@ renewalTLS() {
 
     if [[ "${renewalSuccess}" != "true" ]]; then
         echoContent red " ---> Certificate renewal failed; the next scheduled task will retry"
-        if [[ "${coreInstallType}" == "1" ]]; then
-            handleXray start
-        elif [[ "${coreInstallType}" == "2" ]]; then
-            handleSingBox start
+        if [[ "${stoppedCoreForStandalone}" == true ]]; then
+            if [[ "${coreInstallType}" == "1" ]]; then
+                handleXray start
+            elif [[ "${coreInstallType}" == "2" ]]; then
+                handleSingBox start
+            fi
         fi
-        handleNginx start || return 1
+        if [[ "${nginxWasRunning}" == true ]]; then
+            handleNginx start || return 1
+        fi
         return 1
     fi
 
-    reloadCore
-    handleNginx start || return 1
+    local newPairSha
+    newPairSha=$(certPairSha256 "/etc/v2ray-agent/tls/${domain}.crt" "/etc/v2ray-agent/tls/${domain}.key" || true)
+    writeCertMeta "${domain}" "acme" "/etc/v2ray-agent/tls/${domain}.crt" "/etc/v2ray-agent/tls/${domain}.key" "${newPairSha}"
+    syncNginxRuntimeCerts "${domain}" || return 1
+    reloadCore || return 1
+    if [[ "${nginxWasRunning}" == true ]]; then
+        handleNginx start || return 1
+    elif hasManagedNginxConfig && isNginxRunning; then
+        handleNginx reload || return 1
+    fi
     return 0
+}
+
+showCertificateDetails() {
+    local targetDomain=${currentHost:-${domain}}
+    if [[ -z "${targetDomain}" ]]; then
+        echoContent red " ---> No configured domain or certificate found"
+        return 1
+    fi
+    local crt="/etc/v2ray-agent/tls/${targetDomain}.crt"
+    local key="/etc/v2ray-agent/tls/${targetDomain}.key"
+    echoContent skyBlue "\n===================== Certificate Details ====================="
+    echoContent yellow "Domain: ${targetDomain}"
+    echoContent yellow "Nginx Runtime: ${nginxRuntime:-host}${nginxDockerContainer:+ (${nginxDockerContainer})}"
+    if [[ ! -e "${crt}" && ! -L "${crt}" ]]; then
+        echoContent red "Status: ${crt} not found"
+        return 1
+    fi
+    if readCertMeta "${targetDomain}"; then
+        echoContent yellow "Mode: ${certMetaMode:-unknown}"
+        [[ -n "${certMetaSource}" ]] && echoContent yellow "CRT Source: ${certMetaSource}"
+        [[ -n "${certMetaKeySource}" ]] && echoContent yellow "KEY Source: ${certMetaKeySource}"
+    elif [[ -L "${crt}" ]]; then
+        echoContent yellow "Mode: external (symlink -> $(readlink "${crt}" 2>/dev/null))"
+    else
+        echoContent yellow "Mode: acme / local file"
+    fi
+    if validateCertKeyPair "${crt}" "${key}"; then
+        local info exp days endFmt chain domainsCsv
+        info=$(getCertInfoFields "${crt}" || true)
+        IFS=$'\t' read -r exp days endFmt chain domainsCsv <<<"${info}"
+        echoContent green "Validation: OK (cert/key pair matched)"
+        echoContent skyBlue "SAN/CN: ${domainsCsv}"
+        echoContent skyBlue "Chain length: ${chain}$(((chain < 2)) && echo ' [Leaf-only]' || echo ' [Fullchain]')"
+        echoContent skyBlue "Expires: ${endFmt} (${days} days remaining)"
+    else
+        echoContent red "Validation: FAILED (${certValidationError})"
+    fi
+    echoContent yellow "\n[Remote certd post-deploy SSH hook command]:"
+    echoContent green "  /bin/bash /etc/v2ray-agent/install.sh ReloadTLS"
+    echoContent skyBlue "==============================================================="
+}
+
+manageCertificateMenu() {
+    if [[ "${currentInstallProtocolType}" == ",20," ]]; then
+        echoContent yellow " ---> Only SOCKS5 inbound is installed; use the SOCKS5 inbound menu"
+        return 1
+    fi
+    echoContent skyBlue "\nFunction 1/1: Certificate Management"
+    echoContent red "=============================================================="
+    echoContent yellow "1. Check and renew/reload certificate"
+    echoContent yellow "2. Switch / rebind existing certificate (scan /root, /home or custom path / manual)"
+    echoContent yellow "3. View current certificate details and remote certd SSH hook"
+    echoContent red "=============================================================="
+    local certMenuChoice
+    read -r -p "Please select [default 1]:" certMenuChoice
+    certMenuChoice=${certMenuChoice:-1}
+    case "${certMenuChoice}" in
+    1)
+        renewalTLS 1
+        ;;
+    2)
+        local targetDomain=${currentHost:-${domain}}
+        if [[ -z "${targetDomain}" ]]; then
+            read -r -p "No domain detected; enter target domain:" targetDomain
+            [[ -n "${targetDomain}" ]] || { echoContent red " ---> Domain cannot be empty"; return 1; }
+        fi
+        echoContent yellow "  1. Scan local existing certificates (default /root & /home, custom path supported)"
+        echoContent yellow "  2. Enter certificate and private key paths manually"
+        local rebindChoice
+        read -r -p "Please select [default 1]:" rebindChoice
+        local bound=false
+        if [[ "${rebindChoice:-1}" == "2" ]]; then
+            promptManualExistingCertificate "${targetDomain}" false && bound=true
+        else
+            scanAndSelectExistingCertificate "${targetDomain}" false && bound=true
+        fi
+        if [[ "${bound}" == true ]]; then
+            reloadCore || return 1
+            if hasManagedNginxConfig && isNginxRunning; then
+                handleNginx reload || return 1
+            fi
+            echoContent green " ---> Certificate rebound and services reloaded"
+        fi
+        ;;
+    3)
+        showCertificateDetails
+        ;;
+    *)
+        echoContent red " ---> Wrong selection"
+        ;;
+    esac
 }
 
 # 安装 sing-box
@@ -12601,11 +13202,11 @@ coreVersionManageMenu() {
         singBoxVersionManageMenu 1
     fi
 }
-# Scheduled task check
+# Scheduled task and external hook check (RenewTLS / ReloadTLS / UpdateGeo)
 cronFunction() {
-    if [[ "${cronName}" == "RenewTLS" ]]; then
+    if [[ "${cronName}" == "RenewTLS" || "${cronName}" == "ReloadTLS" ]]; then
         renewalTLS
-        exit 0
+        exit $?
     elif [[ "${cronName}" == "UpdateGeo" ]]; then
         [[ "$coreInstallType" == 1 ]] || exit 0
         updateGeoSite >>/etc/v2ray-agent/crontab_updateGeoSite.log
@@ -14206,7 +14807,7 @@ menu() {
         updateNginxBlog 1
         ;;
     9)
-        renewalTLS 1
+        manageCertificateMenu
         ;;
     10)
         manageCDN 1

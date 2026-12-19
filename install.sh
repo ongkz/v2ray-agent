@@ -2515,25 +2515,7 @@ installTools() {
         fi
     fi
 
-    if [[ "${selectCustomInstallType}" == "7" ]]; then
-        echoContent green " ---> 检测到无需依赖证书的服务，跳过安装"
-    else
-        if [[ ! -d "$HOME/.acme.sh" ]] || [[ -d "$HOME/.acme.sh" && -z $(find "$HOME/.acme.sh/acme.sh") ]]; then
-            echoContent green " ---> 安装acme.sh"
-            curl -s https://get.acme.sh | sh >/etc/v2ray-agent/tls/acme.log 2>&1
-
-            if [[ ! -d "$HOME/.acme.sh" ]] || [[ -z $(find "$HOME/.acme.sh/acme.sh") ]]; then
-                echoContent red "  acme安装失败--->"
-                tail -n 100 /etc/v2ray-agent/tls/acme.log
-                echoContent yellow "错误排查:"
-                echoContent red "  1.获取Github文件失败，请等待Github恢复后尝试，恢复进度可查看 [https://www.githubstatus.com/]"
-                echoContent red "  2.acme.sh脚本出现bug，可查看[https://github.com/acmesh-official/acme.sh] issues"
-                echoContent red "  3.如纯IPv6机器，请设置NAT64,可执行下方命令，如果添加下方命令还是不可用，请尝试更换其他NAT64"
-                echoContent skyBlue "  sed -i \"1i\\\nameserver 2a00:1098:2b::1\\\nnameserver 2a00:1098:2c::1\\\nnameserver 2a01:4f8:c2c:123f::1\\\nnameserver 2a01:4f9:c010:3f02::1\" /etc/resolv.conf"
-                exit 0
-            fi
-        fi
-    fi
+    # acme.sh 改为在 installTLS 明确选择自动申请时按需安装，使用已有证书或纯 Reality 无需下载。
 
 }
 # 开机启动
@@ -3374,80 +3356,533 @@ checkPort() {
     fi
 }
 
-# 安装TLS
-installTLS() {
-    echoContent skyBlue "\n进度  $1/${totalProgress} : 申请TLS证书\n"
-    readAcmeTLS
-    local tlsDomain=${domain}
+# 按需安装 acme.sh（仅在使用 acme.sh 申请证书时调用）
+installAcmeIfNeeded() {
+    mkdir -p /etc/v2ray-agent/tls
+    if [[ -x "$HOME/.acme.sh/acme.sh" || -f "$HOME/.acme.sh/acme.sh" ]]; then
+        return 0
+    fi
+    echoContent green " ---> 按需安装 acme.sh"
+    curl -s https://get.acme.sh | sh >/etc/v2ray-agent/tls/acme.log 2>&1
+    if [[ ! -f "$HOME/.acme.sh/acme.sh" ]]; then
+        echoContent red "  acme安装失败--->"
+        tail -n 100 /etc/v2ray-agent/tls/acme.log
+        echoContent yellow "错误排查:"
+        echoContent red "  1.获取Github文件失败，请等待Github恢复后尝试，恢复进度可查看 [https://www.githubstatus.com/]"
+        echoContent red "  2.acme.sh脚本出现bug，可查看[https://github.com/acmesh-official/acme.sh] issues"
+        echoContent red "  3.如纯IPv6机器，请设置NAT64,可执行下方命令，如果添加下方命令还是不可用，请尝试更换其他NAT64"
+        echoContent skyBlue "  sed -i \"1i\\\nameserver 2a00:1098:2b::1\\\nnameserver 2a00:1098:2c::1\\\nnameserver 2a01:4f8:c2c:123f::1\\\nnameserver 2a01:4f9:c010:3f02::1\" /etc/resolv.conf"
+        return 1
+    fi
+    return 0
+}
 
-    # 安装tls
-    if [[ -f "/etc/v2ray-agent/tls/${tlsDomain}.crt" && -f "/etc/v2ray-agent/tls/${tlsDomain}.key" && -n $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]] || [[ -d "$HOME/.acme.sh/${tlsDomain}_ecc" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.key" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" ]] || [[ "${installedDNSAPIStatus}" == "true" ]]; then
-        echoContent green " ---> 检测到证书"
-        renewalTLS
+# 计算证书与私钥的联合 SHA-256 指纹（自动跟随软链读取实际内容）
+certPairSha256() {
+    local certFile=$1 keyFile=$2
+    [[ -r "${certFile}" && -r "${keyFile}" ]] || return 1
+    { cat "${certFile}"; printf '\n---KEY---\n'; cat "${keyFile}"; } | openssl sha256 2>/dev/null | awk '{print $NF}'
+}
 
-        if [[ -z $(find /etc/v2ray-agent/tls/ -name "${tlsDomain}.crt") ]] || [[ -z $(find /etc/v2ray-agent/tls/ -name "${tlsDomain}.key") ]] || [[ -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]]; then
-            if [[ "${installedDNSAPIStatus}" == "true" ]]; then
-                sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-            else
-                sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${tlsDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-            fi
+# 读写外部/托管证书元数据
+writeCertMeta() {
+    local targetDomain=$1 mode=$2 certSrc=$3 keySrc=$4 pairSha=$5
+    mkdir -p /etc/v2ray-agent/tls
+    cat <<EOF >"/etc/v2ray-agent/tls/${targetDomain}.meta"
+CERT_MODE=${mode}
+CERT_SOURCE=${certSrc}
+KEY_SOURCE=${keySrc}
+CERT_PAIR_SHA256=${pairSha}
+EOF
+}
 
-        else
-            if [[ -d "$HOME/.acme.sh/${tlsDomain}_ecc" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.key" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" ]] || [[ "${installedDNSAPIStatus}" == "true" ]]; then
-                if [[ -z "${lastInstallationConfig}" ]]; then
-                    echoContent yellow " ---> 如未过期或者自定义证书请选择[n]\n"
-                    read -r -p "是否重新安装？[y/n]:" reInstallStatus
-                    if [[ "${reInstallStatus}" == "y" ]]; then
-                        rm -rf /etc/v2ray-agent/tls/*
-                        installTLS "$1"
-                    fi
+readCertMeta() {
+    local targetDomain=$1
+    certMetaMode=
+    certMetaSource=
+    certMetaKeySource=
+    certMetaPairSha=
+    local metaFile="/etc/v2ray-agent/tls/${targetDomain}.meta"
+    [[ -f "${metaFile}" ]] || return 1
+    local k v
+    while IFS='=' read -r k v; do
+        [[ -z "${k}" || "${k}" == \#* ]] && continue
+        case "${k}" in
+        CERT_MODE) certMetaMode=${v} ;;
+        CERT_SOURCE) certMetaSource=${v} ;;
+        KEY_SOURCE) certMetaKeySource=${v} ;;
+        CERT_PAIR_SHA256) certMetaPairSha=${v} ;;
+        esac
+    done <"${metaFile}"
+    return 0
+}
+
+# 提取证书中的全部 SAN DNS 域名（无 SAN 时退回 CN），每行一个
+extractCertDomains() {
+    local certFile=$1
+    local sans
+    sans=$(openssl x509 -in "${certFile}" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | sed -nE 's/^[[:space:]]*DNS://p' | tr '[:upper:]' '[:lower:]' | sed 's/[[:space:]]*$//' | awk '!seen[$0]++')
+    if [[ -n "${sans}" ]]; then
+        printf '%s\n' "${sans}"
+        return 0
+    fi
+    local cn
+    cn=$(openssl x509 -in "${certFile}" -noout -subject -nameopt RFC2253 2>/dev/null | sed -nE 's/^.*CN=([^,\/]+).*$/\1/p' | tr '[:upper:]' '[:lower:]' | head -n 1)
+    [[ -n "${cn}" ]] && printf '%s\n' "${cn}"
+}
+
+# 判断证书是否覆盖目标域名（精确匹配 + 单级通配符 *.example.com）
+certMatchesDomain() {
+    local certFile=$1 targetDomain=$2
+    [[ -n "${targetDomain}" ]] || return 1
+    local td=${targetDomain,,}
+    local d suffix
+    while IFS= read -r d; do
+        [[ -n "${d}" ]] || continue
+        if [[ "${d}" == "${td}" ]]; then
+            return 0
+        fi
+        if [[ "${d}" == \*.* ]]; then
+            suffix=${d#\*}
+            # *.example.com 匹配 a.example.com，不匹配裸域 example.com 或多级 a.b.example.com
+            if [[ "${td}" == *"${suffix}" && "${td}" != "${suffix#.}" ]]; then
+                local prefix=${td%"${suffix}"}
+                if [[ -n "${prefix}" && "${prefix}" != *.* ]]; then
+                    return 0
                 fi
             fi
         fi
+    done < <(extractCertDomains "${certFile}")
+    return 1
+}
 
-    elif [[ -d "$HOME/.acme.sh" ]] && [[ ! -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" || ! -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.key" ]]; then
-        switchDNSAPI
-        if [[ -z "${dnsAPIType}" ]]; then
-            echoContent yellow "\n ---> 不采用API申请证书"
-            echoContent green " ---> 安装TLS证书，需要依赖80端口"
-            allowPort 80
-        fi
-
-        switchSSLType
-        customSSLEmail
-        selectAcmeInstallSSL
-
-        if [[ "${installedDNSAPIStatus}" == "true" ]]; then
-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-        else
-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${tlsDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-        fi
-
-        if [[ ! -f "/etc/v2ray-agent/tls/${tlsDomain}.crt" || ! -f "/etc/v2ray-agent/tls/${tlsDomain}.key" ]] || [[ -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.key") || -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]]; then
-            tail -n 10 /etc/v2ray-agent/tls/acme.log
-            if [[ ${installTLSCount} == "1" ]]; then
-                echoContent red " ---> TLS安装失败，请检查acme日志"
-                exit 0
-            fi
-
-            installTLSCount=1
-            echo
-
-            if tail -n 10 /etc/v2ray-agent/tls/acme.log | grep -q "Could not validate email address as valid"; then
-                echoContent red " ---> 邮箱无法通过SSL厂商验证，请重新输入"
-                echo
-                customSSLEmail "validate email"
-                installTLS "$1"
-            else
-                installTLS "$1"
-            fi
-        fi
-
-        echoContent green " ---> TLS生成成功"
-    else
-        echoContent yellow " ---> 未安装acme.sh"
-        exit 0
+# 严格校验证书与私钥（可读、非加密、PEM合法、公私钥加密学匹配）
+validateCertKeyPair() {
+    local certFile=$1 keyFile=$2
+    certValidationError=
+    if [[ ! -f "${certFile}" || ! -r "${certFile}" || ! -s "${certFile}" ]]; then
+        certValidationError="证书文件不存在、不可读或为空：${certFile}"
+        return 1
     fi
+    if [[ ! -f "${keyFile}" || ! -r "${keyFile}" || ! -s "${keyFile}" ]]; then
+        certValidationError="私钥文件不存在、不可读或为空：${keyFile}"
+        return 1
+    fi
+    if grep -q "BEGIN ENCRYPTED PRIVATE KEY" "${keyFile}" 2>/dev/null || grep -q "Proc-Type: 4,ENCRYPTED" "${keyFile}" 2>/dev/null; then
+        certValidationError="私钥包含加密口令，暂不支持自动加载：${keyFile}"
+        return 1
+    fi
+    if ! openssl x509 -in "${certFile}" -noout </dev/null >/dev/null 2>&1; then
+        certValidationError="无法解析 X.509 证书（PEM 格式无效）：${certFile}"
+        return 1
+    fi
+    local certPubSha keyPubSha
+    certPubSha=$(openssl x509 -in "${certFile}" -pubkey -noout </dev/null 2>/dev/null | openssl sha256 2>/dev/null | awk '{print $NF}')
+    keyPubSha=$(openssl pkey -in "${keyFile}" -pubout </dev/null 2>/dev/null | openssl sha256 2>/dev/null | awk '{print $NF}')
+    if [[ -z "${certPubSha}" || -z "${keyPubSha}" ]]; then
+        certValidationError="无法提取证书或私钥公钥（请确认私钥未加密且格式正确）"
+        return 1
+    fi
+    if [[ "${certPubSha}" != "${keyPubSha}" ]]; then
+        certValidationError="证书与私钥公钥不匹配（可能处于半传输覆盖状态或配对错误）"
+        return 1
+    fi
+    return 0
+}
+
+# 解析证书有效期、链长度与域名列表：输出 expired(0/1)\tremainingDays\tnotAfterFmt\tchainCount\tdomainsCsv
+getCertInfoFields() {
+    local certFile=$1
+    local notAfter expiryTime now remainingSec remainingDays expired=0 notAfterFmt chainCount domainsCsv
+    notAfter=$(openssl x509 -in "${certFile}" -noout -enddate </dev/null 2>/dev/null) || return 1
+    notAfter=${notAfter#notAfter=}
+    expiryTime=$(date +%s -d "${notAfter}" 2>/dev/null) || return 1
+    now=$(date +%s)
+    remainingSec=$((expiryTime - now))
+    if ((remainingSec <= 0)); then
+        remainingDays=0
+        expired=1
+    else
+        remainingDays=$(((remainingSec + 86399) / 86400))
+    fi
+    notAfterFmt=$(date -d @"${expiryTime}" +"%F %H:%M:%S" 2>/dev/null || printf '%s' "${notAfter}")
+    chainCount=$(grep -c "BEGIN CERTIFICATE" "${certFile}" 2>/dev/null || echo 1)
+    domainsCsv=$(extractCertDomains "${certFile}" | paste -sd ',' -)
+    printf '%s\t%s\t%s\t%s\t%s\n' "${expired}" "${remainingDays}" "${notAfterFmt}" "${chainCount}" "${domainsCsv:-unknown}"
+}
+
+# 绑定外部已有证书（默认软链接至 /etc/v2ray-agent/tls/<domain>.{crt,key}，绝不修改外部原文件）
+bindExternalCertificate() {
+    local targetDomain=$1 certPath=$2 keyPath=$3 allowSwitchDomain=${4:-true}
+    if ! validateCertKeyPair "${certPath}" "${keyPath}"; then
+        echoContent red " ---> 证书校验失败：${certValidationError}"
+        return 1
+    fi
+
+    local info expired remainingDays notAfterFmt chainCount domainsCsv
+    info=$(getCertInfoFields "${certPath}") || {
+        echoContent red " ---> 无法解析证书元数据：${certPath}"
+        return 1
+    }
+    IFS=$'\t' read -r expired remainingDays notAfterFmt chainCount domainsCsv <<<"${info}"
+
+    if ((expired == 1)); then
+        echoContent red " ---> 警告：该证书已于 ${notAfterFmt} 过期！"
+        read -r -p "仍要继续绑定此过期证书？[y/n]:" forceExpired
+        [[ "${forceExpired}" == "y" ]] || return 1
+    fi
+
+    if ((chainCount < 2)); then
+        echoContent yellow " ---> 提示：该证书仅包含 1 张叶证书（非 fullchain 完整链），部分客户端可能提示证书链不完整，建议优先使用 fullchain 文件。"
+    fi
+
+    if [[ -n "${targetDomain}" ]] && ! certMatchesDomain "${certPath}" "${targetDomain}"; then
+        echoContent yellow " ---> 警告：当前域名 [${targetDomain}] 与证书包含域名 [${domainsCsv}] 不匹配"
+        if [[ "${allowSwitchDomain}" == true ]]; then
+            local firstCertDomain
+            firstCertDomain=$(printf '%s\n' "${domainsCsv}" | tr ',' '\n' | grep -v '^\*\.' | head -n 1)
+            echoContent yellow "  1. 仍使用当前域名 [${targetDomain}] 绑定该证书"
+            if [[ -n "${firstCertDomain}" ]]; then
+                echoContent yellow "  2. 将本次安装域名切换为证书域名 [${firstCertDomain}]"
+            fi
+            echoContent yellow "  3. 取消并重新选择"
+            local mismatchAction
+            read -r -p "请选择 [默认 3]:" mismatchAction
+            case "${mismatchAction}" in
+            1) ;;
+            2)
+                if [[ -n "${firstCertDomain}" ]]; then
+                    targetDomain=${firstCertDomain}
+                    domain=${firstCertDomain}
+                    dnsTLSDomain=$(echo "${domain}" | awk -F "." '{$1="";print $0}' | sed 's/^[[:space:]]*//' | sed 's/ /./g')
+                    echoContent green " ---> 已将域名切换为：${domain}"
+                else
+                    return 1
+                fi
+                ;;
+            *) return 1 ;;
+            esac
+        else
+            read -r -p "域名不匹配，是否仍强制绑定？[y/n]:" forceMismatch
+            [[ "${forceMismatch}" == "y" ]] || return 1
+        fi
+    fi
+
+    mkdir -p /etc/v2ray-agent/tls || return 1
+    ln -sfn "${certPath}" "/etc/v2ray-agent/tls/${targetDomain}.crt" || return 1
+    ln -sfn "${keyPath}" "/etc/v2ray-agent/tls/${targetDomain}.key" || return 1
+
+    local pairSha
+    pairSha=$(certPairSha256 "/etc/v2ray-agent/tls/${targetDomain}.crt" "/etc/v2ray-agent/tls/${targetDomain}.key") || return 1
+    writeCertMeta "${targetDomain}" "external" "${certPath}" "${keyPath}" "${pairSha}"
+    syncNginxRuntimeCerts "${targetDomain}" || return 1
+
+    echoContent green " ---> 外部证书绑定成功（软链接方式，远端 certd 覆盖原文件后自动跟随）"
+    echoContent skyBlue " ---> 域名: ${targetDomain} | 证书覆盖: ${domainsCsv} | 剩余天数: ${remainingDays} 天（到期: ${notAfterFmt}）"
+    echoContent skyBlue " ---> 证书软链: /etc/v2ray-agent/tls/${targetDomain}.crt -> ${certPath}"
+    echoContent skyBlue " ---> 私钥软链: /etc/v2ray-agent/tls/${targetDomain}.key -> ${keyPath}"
+    echoContent yellow " ---> [远端 certd 联动提示] 可在 certd 部署后置 SSH 命令中配置：/bin/bash /etc/v2ray-agent/install.sh ReloadTLS"
+    return 0
+}
+
+# 扫描目录（默认 /root 与 /home）并通过 OpenSSL 公钥指纹自动配对已有证书
+scanAndSelectExistingCertificate() {
+    local targetDomain=$1 allowSwitchDomain=${2:-true}
+    local scanInput
+    while true; do
+        echo
+        read -r -p "请输入要扫描的目录[多个目录用逗号或空格分隔，回车默认扫描 /root 和 /home]:" scanInput || return 1
+        local -a scanDirs=()
+        if [[ -z "${scanInput//[[:space:]]/}" ]]; then
+            [[ -d /root ]] && scanDirs+=(/root)
+            [[ -d /home ]] && scanDirs+=(/home)
+        else
+            local normalizedInput=${scanInput//,/ }
+            local d
+            for d in ${normalizedInput}; do
+                [[ -d "${d}" ]] && scanDirs+=("${d}") || echoContent yellow " ---> 忽略不存在的目录：${d}"
+            done
+        fi
+
+        if ((${#scanDirs[@]} == 0)); then
+            echoContent red " ---> 未找到有效扫描目录"
+            read -r -p "是否重新输入扫描目录？[y/n]:" retryDir
+            [[ "${retryDir}" == "y" ]] && continue || return 1
+        fi
+
+        echoContent skyBlue " ---> 正在扫描并校验证书与私钥配对（目录：${scanDirs[*]}）..."
+
+        local -A keyByPub=()
+        local -A keyByDirPub=()
+        local -a certCandidates=()
+        local encryptedCount=0
+        local f fSize pubSha dirPath
+
+        while IFS= read -r -d '' f; do
+            [[ -f "${f}" && -r "${f}" && -s "${f}" ]] || continue
+            fSize=$(wc -c <"${f}" 2>/dev/null || echo 999999)
+            ((fSize > 524288)) && continue
+
+            if grep -q "BEGIN ENCRYPTED PRIVATE KEY" "${f}" 2>/dev/null || grep -q "Proc-Type: 4,ENCRYPTED" "${f}" 2>/dev/null; then
+                encryptedCount=$((encryptedCount + 1))
+                continue
+            fi
+
+            if grep -qE "BEGIN (EC |RSA |DSA )?PRIVATE KEY" "${f}" 2>/dev/null; then
+                pubSha=$(openssl pkey -in "${f}" -pubout </dev/null 2>/dev/null | openssl sha256 2>/dev/null | awk '{print $NF}')
+                if [[ -n "${pubSha}" ]]; then
+                    dirPath=$(dirname "${f}")
+                    keyByDirPub["${dirPath}|${pubSha}"]="${f}"
+                    [[ -z "${keyByPub[${pubSha}]:-}" ]] && keyByPub["${pubSha}"]="${f}"
+                fi
+            fi
+
+            if grep -q "BEGIN CERTIFICATE" "${f}" 2>/dev/null; then
+                certCandidates+=("${f}")
+            fi
+        done < <(
+            find "${scanDirs[@]}" -maxdepth 6 \
+                \( -type d \( -name .ssh -o -name .gnupg -o -name .git -o -name node_modules -o -name .cache -o -name .venv -o -name venv -o -name .npm -o -name .cargo -o -name Trash \) -prune \) \
+                -o \( \( -type f -o -type l \) \( -iname '*.crt' -o -iname '*.cer' -o -iname '*.pem' -o -iname '*.key' -o -iname '*.fullchain' \) -print0 \) 2>/dev/null
+        )
+
+        # 同目录同公钥去重：优先选择完整链（chainCount 更高，或文件名含 fullchain）
+        local -A bestCertByGroup=()
+        local -A bestKeyByGroup=()
+        local -A bestScoreByGroup=()
+        local matchedKey cInfo cExp cDays cEnd cChain cDomains score groupKey
+        for f in "${certCandidates[@]}"; do
+            pubSha=$(openssl x509 -in "${f}" -pubkey -noout </dev/null 2>/dev/null | openssl sha256 2>/dev/null | awk '{print $NF}')
+            [[ -n "${pubSha}" ]] || continue
+            dirPath=$(dirname "${f}")
+            matchedKey=${keyByDirPub["${dirPath}|${pubSha}"]:-${keyByPub["${pubSha}"]:-}}
+            [[ -n "${matchedKey}" ]] || continue
+
+            cInfo=$(getCertInfoFields "${f}") || continue
+            IFS=$'\t' read -r cExp cDays cEnd cChain cDomains <<<"${cInfo}"
+            score=$((cChain * 10))
+            [[ "${f,,}" == *fullchain* ]] && score=$((score + 5))
+            groupKey="${dirPath}|${pubSha}"
+            if [[ -z "${bestScoreByGroup[${groupKey}]:-}" ]] || ((score > bestScoreByGroup[${groupKey}])); then
+                bestScoreByGroup["${groupKey}"]=${score}
+                bestCertByGroup["${groupKey}"]="${f}"
+                bestKeyByGroup["${groupKey}"]="${matchedKey}"
+            fi
+        done
+
+        local -a tier1=() tier2=() tier3=() ordered=()
+        local k crtPath keyPath
+        for k in "${!bestCertByGroup[@]}"; do
+            crtPath=${bestCertByGroup[${k}]}
+            keyPath=${bestKeyByGroup[${k}]}
+            cInfo=$(getCertInfoFields "${crtPath}") || continue
+            IFS=$'\t' read -r cExp cDays cEnd cChain cDomains <<<"${cInfo}"
+            if ((cExp == 1)); then
+                tier3+=("${crtPath}"$'\t'"${keyPath}"$'\t'"${cExp}"$'\t'"${cDays}"$'\t'"${cEnd}"$'\t'"${cChain}"$'\t'"${cDomains}"$'\t'"已过期")
+            elif [[ -n "${targetDomain}" ]] && certMatchesDomain "${crtPath}" "${targetDomain}"; then
+                tier1+=("${crtPath}"$'\t'"${keyPath}"$'\t'"${cExp}"$'\t'"${cDays}"$'\t'"${cEnd}"$'\t'"${cChain}"$'\t'"${cDomains}"$'\t'"匹配域名")
+            else
+                tier2+=("${crtPath}"$'\t'"${keyPath}"$'\t'"${cExp}"$'\t'"${cDays}"$'\t'"${cEnd}"$'\t'"${cChain}"$'\t'"${cDomains}"$'\t'"域名不同")
+            fi
+        done
+        ordered=("${tier1[@]}" "${tier2[@]}" "${tier3[@]}")
+
+        if ((encryptedCount > 0)); then
+            echoContent yellow " ---> 已自动跳过 ${encryptedCount} 个带密码加密的私钥文件"
+        fi
+
+        if ((${#ordered[@]} == 0)); then
+            echoContent yellow " ---> 未在 [${scanDirs[*]}] 下发现可配对的证书与私钥"
+            echoContent yellow "  1. 重新输入其他目录扫描"
+            echoContent yellow "  2. 手动输入证书与私钥绝对路径"
+            echoContent yellow "  3. 返回上一级"
+            local emptyAction
+            read -r -p "请选择 [默认 1]:" emptyAction
+            case "${emptyAction:-1}" in
+            1) continue ;;
+            2) promptManualExistingCertificate "${targetDomain}" "${allowSwitchDomain}" && return 0 || continue ;;
+            *) return 1 ;;
+            esac
+        fi
+
+        echoContent skyBlue "\n===================== 扫描到以下可用证书 ====================="
+        local idx item tag chainLabel
+        for idx in "${!ordered[@]}"; do
+            IFS=$'\t' read -r crtPath keyPath cExp cDays cEnd cChain cDomains tag <<<"${ordered[idx]}"
+            chainLabel="Fullchain(${cChain})"
+            ((cChain < 2)) && chainLabel="仅叶证书"
+            if [[ "${tag}" == "匹配域名" ]]; then
+                echoContent green "$((idx + 1)). [${tag}] ${cDomains} | 剩余 ${cDays} 天 | ${chainLabel}"
+            elif [[ "${tag}" == "已过期" ]]; then
+                echoContent red "$((idx + 1)). [${tag}] ${cDomains} | 到期 ${cEnd} | ${chainLabel}"
+            else
+                echoContent yellow "$((idx + 1)). [${tag}] ${cDomains} | 剩余 ${cDays} 天 | ${chainLabel}"
+            fi
+            echoContent gray "    CRT: ${crtPath}"
+            echoContent gray "    KEY: ${keyPath}"
+        done
+        echoContent skyBlue "=============================================================="
+        echoContent yellow "输入编号选择证书 | r.更换目录重扫 | m.手动输入路径 | q.返回"
+        local pick
+        read -r -p "请选择:" pick
+        case "${pick}" in
+        r | R) continue ;;
+        m | M) promptManualExistingCertificate "${targetDomain}" "${allowSwitchDomain}" && return 0 || continue ;;
+        q | Q | '') return 1 ;;
+        *)
+            if [[ "${pick}" =~ ^[0-9]+$ ]] && ((pick >= 1 && pick <= ${#ordered[@]})); then
+                IFS=$'\t' read -r crtPath keyPath cExp cDays cEnd cChain cDomains tag <<<"${ordered[pick - 1]}"
+                if bindExternalCertificate "${targetDomain}" "${crtPath}" "${keyPath}" "${allowSwitchDomain}"; then
+                    return 0
+                fi
+            else
+                echoContent red " ---> 输入无效，请重新选择"
+            fi
+            ;;
+        esac
+    done
+}
+
+# 手动输入已有证书与私钥绝对路径
+promptManualExistingCertificate() {
+    local targetDomain=$1 allowSwitchDomain=${2:-true}
+    local certPath keyPath
+    echo
+    read -r -p "请输入证书文件绝对路径（.crt / .pem / .cer）:" certPath
+    read -r -p "请输入私钥文件绝对路径（.key / .pem，合拼文件可留空同上）:" keyPath
+    [[ -z "${keyPath}" ]] && keyPath=${certPath}
+    bindExternalCertificate "${targetDomain}" "${certPath}" "${keyPath}" "${allowSwitchDomain}"
+}
+
+# 使用 acme.sh 申请证书流程
+issueTLSWithAcme() {
+    local step=$1
+    local tlsDomain=${domain}
+    installAcmeIfNeeded || return 1
+
+    dnsAPIType=
+    switchDNSAPI
+    if [[ -z "${dnsAPIType}" ]]; then
+        echoContent yellow "\n ---> 不采用API申请证书"
+        echoContent green " ---> 安装TLS证书，需要依赖80端口"
+        local occ80=
+        if occ80=$(isPortInUseByOther 80 "nginx"); then
+            echoContent red " ---> 检测到 80 端口当前已被 [${occ80}] 占用，acme.sh --standalone 将无法绑定 80 端口！"
+            echoContent yellow " ---> 建议返回选择「已有证书（如 certd）」或「DNS API」方式签发证书"
+            read -r -p "是否仍要强制尝试 80 端口申请？[y/n]:" forcePort80
+            [[ "${forcePort80}" == "y" ]] || return 1
+        elif [[ "${nginxRuntime:-host}" == "host" ]] && isNginxRunning; then
+            echoContent yellow " ---> 临时停止宿主机 Nginx 以释放 80 端口用于证书签发"
+            handleNginx stop || return 1
+        fi
+        allowPort 80
+    fi
+
+    switchSSLType
+    customSSLEmail
+    selectAcmeInstallSSL
+
+    if [[ "${installedDNSAPIStatus}" == "true" ]]; then
+        sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
+    else
+        sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${tlsDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
+    fi
+
+    if [[ ! -f "/etc/v2ray-agent/tls/${tlsDomain}.crt" || ! -f "/etc/v2ray-agent/tls/${tlsDomain}.key" ]] || [[ -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.key") || -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]]; then
+        tail -n 10 /etc/v2ray-agent/tls/acme.log
+        if [[ ${installTLSCount} == "1" ]]; then
+            echoContent red " ---> TLS安装失败，请检查acme日志"
+            return 1
+        fi
+        installTLSCount=1
+        echo
+        if tail -n 10 /etc/v2ray-agent/tls/acme.log | grep -q "Could not validate email address as valid"; then
+            echoContent red " ---> 邮箱无法通过SSL厂商验证，请重新输入"
+            echo
+            customSSLEmail "validate email"
+        fi
+        issueTLSWithAcme "${step}"
+        return $?
+    fi
+
+    local pairSha
+    pairSha=$(certPairSha256 "/etc/v2ray-agent/tls/${tlsDomain}.crt" "/etc/v2ray-agent/tls/${tlsDomain}.key" || true)
+    writeCertMeta "${tlsDomain}" "acme" "/etc/v2ray-agent/tls/${tlsDomain}.crt" "/etc/v2ray-agent/tls/${tlsDomain}.key" "${pairSha}"
+    syncNginxRuntimeCerts "${tlsDomain}" || return 1
+    echoContent green " ---> TLS生成成功"
+    return 0
+}
+
+# 安装/绑定 TLS 证书（支持：复用现有 / 扫描 /root,/home 或自定义目录 / 手动路径 / acme.sh）
+installTLS() {
+    echoContent skyBlue "\n进度  $1/${totalProgress} : 配置TLS证书\n"
+    mkdir -p /etc/v2ray-agent/tls
+    readAcmeTLS
+    local tlsDomain=${domain}
+    local existingCrt="/etc/v2ray-agent/tls/${tlsDomain}.crt"
+    local existingKey="/etc/v2ray-agent/tls/${tlsDomain}.key"
+
+    if [[ -f "${existingCrt}" && -f "${existingKey}" ]] && validateCertKeyPair "${existingCrt}" "${existingKey}"; then
+        local info exp days endFmt chain domainsCsv modeLabel="本地文件"
+        info=$(getCertInfoFields "${existingCrt}" || true)
+        IFS=$'\t' read -r exp days endFmt chain domainsCsv <<<"${info}"
+        if readCertMeta "${tlsDomain}" && [[ "${certMetaMode}" == "external" ]]; then
+            modeLabel="外部软链 (${certMetaSource})"
+        elif [[ -L "${existingCrt}" ]]; then
+            modeLabel="外部软链 ($(readlink -f "${existingCrt}" 2>/dev/null))"
+        elif [[ -s "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" || "${installedDNSAPIStatus}" == "true" ]]; then
+            modeLabel="acme.sh"
+        fi
+
+        if [[ -n "${lastInstallationConfig}" ]]; then
+            syncNginxRuntimeCerts "${tlsDomain}" || return 1
+            echoContent green " ---> 沿用现有有效证书（${modeLabel}，剩余 ${days:-?} 天）"
+            return 0
+        fi
+
+        echoContent green " ---> 检测到当前域名已有有效证书："
+        echoContent skyBlue "      来源: ${modeLabel}"
+        echoContent skyBlue "      覆盖域名: ${domainsCsv:-${tlsDomain}} | 剩余天数: ${days:-?} 天（到期: ${endFmt:-未知}）"
+        echoContent yellow "  1. 继续使用当前证书 [默认]"
+        echoContent yellow "  2. 更换证书来源（扫描已有证书 / 手动指定 / acme.sh 重新申请）"
+        local keepChoice
+        read -r -p "请选择 [回车默认 1]:" keepChoice
+        if [[ -z "${keepChoice}" || "${keepChoice}" == "1" ]]; then
+            syncNginxRuntimeCerts "${tlsDomain}" || return 1
+            return 0
+        fi
+    fi
+
+    while true; do
+        echoContent skyBlue "\n===================== 选择 TLS 证书来源 ====================="
+        echoContent yellow "1. 扫描本机已有证书（默认 /root 和 /home，支持自定义目录）[推荐用于 certd]"
+        echoContent yellow "2. 手动指定已有证书与私钥绝对路径"
+        echoContent yellow "3. 使用 acme.sh 自动申请证书（支持 DNS API / 80 端口）"
+        echoContent skyBlue "=============================================================="
+        local certSourceChoice
+        read -r -p "请选择 [默认 1]:" certSourceChoice || return 1
+        certSourceChoice=${certSourceChoice:-1}
+        case "${certSourceChoice}" in
+        1)
+            if scanAndSelectExistingCertificate "${domain}" true; then
+                return 0
+            fi
+            ;;
+        2)
+            if promptManualExistingCertificate "${domain}" true; then
+                return 0
+            fi
+            ;;
+        3)
+            if issueTLSWithAcme "$1"; then
+                return 0
+            fi
+            ;;
+        *)
+            echoContent red " ---> 输入无效，请重新选择"
+            ;;
+        esac
+    done
 }
 
 # 初始化随机字符串
@@ -3787,41 +4222,105 @@ installCronUpdateGeo() {
     fi
 }
 
-# 更新证书
+# 更新/重载证书（支持外部 certd 软链安全检测重载 + acme.sh DNS API 零停服续签 + standalone 按需恢复 Nginx）
 renewalTLS() {
     if [[ "${currentInstallProtocolType}" == ",20," ]]; then
         echoContent yellow " ---> 仅安装 SOCKS5 入站，请通过 SOCKS5 入站菜单管理配置"
         return 1
     fi
 
-    if [[ -n $1 ]]; then
-        echoContent skyBlue "\n进度  $1/1 : 更新证书"
+    if [[ -n $1 && "$1" != "reload" ]]; then
+        echoContent skyBlue "\n进度  $1/1 : 更新/重载证书"
     fi
     local domain=${currentHost}
     if [[ -z "${currentHost}" && -n "${tlsDomain}" ]]; then
         domain=${tlsDomain}
     fi
+    if [[ -z "${domain}" ]]; then
+        echoContent red " ---> 未检测到已配置域名，跳过证书检查"
+        return 1
+    fi
     readAcmeTLS
 
+    local certPath="/etc/v2ray-agent/tls/${domain}.crt"
+    local keyPath="/etc/v2ray-agent/tls/${domain}.key"
+
     local acmeCertPath=
+    local acmeConfPath=
     local acmeInstallDomain="${domain}"
     if [[ -s "$HOME/.acme.sh/${domain}_ecc/${domain}.cer" && -s "$HOME/.acme.sh/${domain}_ecc/${domain}.key" ]]; then
         acmeCertPath="$HOME/.acme.sh/${domain}_ecc/${domain}.cer"
+        acmeConfPath="$HOME/.acme.sh/${domain}_ecc/${domain}.conf"
     elif [[ "${installedDNSAPIStatus}" == "true" ]]; then
         acmeCertPath=$(compgen -G "$HOME/.acme.sh/*${dnsTLSDomain}_ecc/*${dnsTLSDomain}.cer" | head -n 1)
+        acmeConfPath="${acmeCertPath%.cer}.conf"
         acmeInstallDomain="*.${dnsTLSDomain}"
     fi
 
-    if [[ -z "${acmeCertPath}" || ! -s "${acmeCertPath}" ]]; then
-        if [[ -s "/etc/v2ray-agent/tls/${domain}.crt" && -s "/etc/v2ray-agent/tls/${domain}.key" ]]; then
-            echoContent yellow " ---> 检测到使用自定义证书，无法执行renew操作。"
-        else
-            echoContent red " ---> 未安装"
+    # 判定外部证书模式（certd 等外部管理：meta 标记 external，或软链且非 acme，或无对应 acme 证书但本地有自定义证书）
+    local isExternalCert=false
+    if readCertMeta "${domain}" && [[ "${certMetaMode}" == "external" ]]; then
+        isExternalCert=true
+    elif [[ -L "${certPath}" || -z "${acmeCertPath}" || ! -s "${acmeCertPath}" ]]; then
+        if [[ -e "${certPath}" || -L "${certPath}" ]]; then
+            isExternalCert=true
         fi
+    fi
+
+    if [[ "${isExternalCert}" == true ]]; then
+        if ! validateCertKeyPair "${certPath}" "${keyPath}"; then
+            echoContent red " ---> 外部证书校验失败，已拒绝重载以保护在线服务：${certValidationError}"
+            return 1
+        fi
+
+        local info expired remainingDays notAfterFmt chainCount domainsCsv
+        info=$(getCertInfoFields "${certPath}") || {
+            echoContent red " ---> 无法读取外部证书到期时间"
+            return 1
+        }
+        IFS=$'\t' read -r expired remainingDays notAfterFmt chainCount domainsCsv <<<"${info}"
+        local tlsStatus=${remainingDays}
+        ((expired == 1)) && tlsStatus="已过期"
+
+        echoContent skyBlue " ---> 证书模式: 外部托管证书（certd / 自定义）"
+        echoContent skyBlue " ---> 证书检查日期:$(date "+%F %H:%M:%S")"
+        echoContent skyBlue " ---> 证书真实到期时间:${notAfterFmt}"
+        echoContent skyBlue " ---> 证书剩余天数:${tlsStatus}"
+
+        local currentSha
+        currentSha=$(certPairSha256 "${certPath}" "${keyPath}") || {
+            echoContent red " ---> 无法计算外部证书指纹"
+            return 1
+        }
+
+        if [[ -n "${certMetaPairSha}" && "${currentSha}" == "${certMetaPairSha}" ]]; then
+            if ((expired == 1 || remainingDays <= sslRenewalThresholdDays)); then
+                echoContent yellow " ---> 警告：外部证书即将到期或已过期（剩余 ${tlsStatus}），请检查远端 certd 推送任务"
+            else
+                echoContent green " ---> 外部证书内容未变化且有效，无需重载"
+            fi
+            return 0
+        fi
+
+        echoContent green " ---> 检测到外部证书已更新且校验通过，开始同步并重载服务"
+        syncNginxRuntimeCerts "${domain}" || return 1
+        reloadCore || return 1
+        if hasManagedNginxConfig && isNginxRunning; then
+            handleNginx reload || return 1
+        fi
+        local srcCrt srcKey
+        srcCrt=${certMetaSource:-$(readlink "${certPath}" 2>/dev/null || echo "${certPath}")}
+        srcKey=${certMetaKeySource:-$(readlink "${keyPath}" 2>/dev/null || echo "${keyPath}")}
+        writeCertMeta "${domain}" "external" "${srcCrt}" "${srcKey}" "${currentSha}"
+        echoContent green " ---> 外部证书热重载完成（新到期时间: ${notAfterFmt}）"
         return 0
     fi
 
-    local certPath="/etc/v2ray-agent/tls/${domain}.crt"
+    if [[ -z "${acmeCertPath}" || ! -s "${acmeCertPath}" ]]; then
+        echoContent red " ---> 未安装证书"
+        return 0
+    fi
+
     if [[ ! -s "${certPath}" ]]; then
         certPath=${acmeCertPath}
     fi
@@ -3865,12 +4364,25 @@ renewalTLS() {
     fi
 
     echoContent yellow " ---> 证书进入 ${sslRenewalThresholdDays} 天续期窗口，开始更新"
-    handleNginx stop || return 1
+    local acmeUsesDNS=false
+    if [[ "${installedDNSAPIStatus}" == "true" ]] || { [[ -f "${acmeConfPath}" ]] && grep -qE "^Le_Webroot='?dns_" "${acmeConfPath}"; }; then
+        acmeUsesDNS=true
+    fi
 
-    if [[ "${coreInstallType}" == "1" ]]; then
-        handleXray stop
-    elif [[ "${coreInstallType}" == "2" ]]; then
-        handleSingBox stop
+    local nginxWasRunning=false
+    local stoppedCoreForStandalone=false
+    if [[ "${acmeUsesDNS}" == false ]]; then
+        if [[ "${nginxRuntime:-host}" == "host" || "${nginxRuntime:-host}" == "docker-managed" ]] && isNginxRunning; then
+            nginxWasRunning=true
+            handleNginx stop || return 1
+        fi
+        if [[ "${coreInstallType}" == "1" ]]; then
+            handleXray stop
+            stoppedCoreForStandalone=true
+        elif [[ "${coreInstallType}" == "2" ]]; then
+            handleSingBox stop
+            stoppedCoreForStandalone=true
+        fi
     fi
 
     local renewalSuccess=false
@@ -3889,18 +4401,123 @@ renewalTLS() {
 
     if [[ "${renewalSuccess}" != "true" ]]; then
         echoContent red " ---> 证书续期失败，下一次定时任务将继续重试"
-        if [[ "${coreInstallType}" == "1" ]]; then
-            handleXray start
-        elif [[ "${coreInstallType}" == "2" ]]; then
-            handleSingBox start
+        if [[ "${stoppedCoreForStandalone}" == true ]]; then
+            if [[ "${coreInstallType}" == "1" ]]; then
+                handleXray start
+            elif [[ "${coreInstallType}" == "2" ]]; then
+                handleSingBox start
+            fi
         fi
-        handleNginx start || return 1
+        if [[ "${nginxWasRunning}" == true ]]; then
+            handleNginx start || return 1
+        fi
         return 1
     fi
 
-    reloadCore
-    handleNginx start || return 1
+    local newPairSha
+    newPairSha=$(certPairSha256 "/etc/v2ray-agent/tls/${domain}.crt" "/etc/v2ray-agent/tls/${domain}.key" || true)
+    writeCertMeta "${domain}" "acme" "/etc/v2ray-agent/tls/${domain}.crt" "/etc/v2ray-agent/tls/${domain}.key" "${newPairSha}"
+    syncNginxRuntimeCerts "${domain}" || return 1
+    reloadCore || return 1
+    if [[ "${nginxWasRunning}" == true ]]; then
+        handleNginx start || return 1
+    elif hasManagedNginxConfig && isNginxRunning; then
+        handleNginx reload || return 1
+    fi
     return 0
+}
+
+# 查看当前证书详情与远端 certd SSH 后置钩子提示
+showCertificateDetails() {
+    local targetDomain=${currentHost:-${domain}}
+    if [[ -z "${targetDomain}" ]]; then
+        echoContent red " ---> 未检测到已配置的域名或证书"
+        return 1
+    fi
+    local crt="/etc/v2ray-agent/tls/${targetDomain}.crt"
+    local key="/etc/v2ray-agent/tls/${targetDomain}.key"
+    echoContent skyBlue "\n===================== 当前证书详情 ====================="
+    echoContent yellow "当前域名: ${targetDomain}"
+    echoContent yellow "Nginx 运行模式: ${nginxRuntime:-host}${nginxDockerContainer:+ (${nginxDockerContainer})}"
+    if [[ ! -e "${crt}" && ! -L "${crt}" ]]; then
+        echoContent red "证书状态: 未找到 ${crt}"
+        return 1
+    fi
+    if readCertMeta "${targetDomain}"; then
+        echoContent yellow "证书模式: ${certMetaMode:-unknown}"
+        [[ -n "${certMetaSource}" ]] && echoContent yellow "证书来源: ${certMetaSource}"
+        [[ -n "${certMetaKeySource}" ]] && echoContent yellow "私钥来源: ${certMetaKeySource}"
+    elif [[ -L "${crt}" ]]; then
+        echoContent yellow "证书模式: external（软链 -> $(readlink "${crt}" 2>/dev/null)）"
+    else
+        echoContent yellow "证书模式: acme / 本地文件"
+    fi
+    if validateCertKeyPair "${crt}" "${key}"; then
+        local info exp days endFmt chain domainsCsv
+        info=$(getCertInfoFields "${crt}" || true)
+        IFS=$'\t' read -r exp days endFmt chain domainsCsv <<<"${info}"
+        echoContent green "校验状态: 通过（公私钥匹配）"
+        echoContent skyBlue "覆盖域名(SAN/CN): ${domainsCsv}"
+        echoContent skyBlue "证书链数: ${chain}$(((chain < 2)) && echo ' [仅叶证书]' || echo ' [Fullchain]')"
+        echoContent skyBlue "到期时间: ${endFmt}（剩余 ${days} 天）"
+    else
+        echoContent red "校验状态: 失败（${certValidationError}）"
+    fi
+    echoContent yellow "\n[远端 certd 部署后置 SSH 命令（推送完证书后秒级校验并重载）]:"
+    echoContent green "  /bin/bash /etc/v2ray-agent/install.sh ReloadTLS"
+    echoContent skyBlue "========================================================"
+}
+
+# 主菜单 9.证书管理（3 项子菜单）
+manageCertificateMenu() {
+    if [[ "${currentInstallProtocolType}" == ",20," ]]; then
+        echoContent yellow " ---> 仅安装 SOCKS5 入站，请通过 SOCKS5 入站菜单管理配置"
+        return 1
+    fi
+    echoContent skyBlue "\n功能 1/1 : 证书管理"
+    echoContent red "=============================================================="
+    echoContent yellow "1. 检查并更新/重载证书"
+    echoContent yellow "2. 切换/重新绑定已有证书（扫描 /root、/home 或自定义路径 / 手动指定）"
+    echoContent yellow "3. 查看当前证书详情与远端 certd SSH 后置命令"
+    echoContent red "=============================================================="
+    local certMenuChoice
+    read -r -p "请选择 [默认 1]:" certMenuChoice
+    certMenuChoice=${certMenuChoice:-1}
+    case "${certMenuChoice}" in
+    1)
+        renewalTLS 1
+        ;;
+    2)
+        local targetDomain=${currentHost:-${domain}}
+        if [[ -z "${targetDomain}" ]]; then
+            read -r -p "未检测到当前域名，请输入要绑定证书的域名:" targetDomain
+            [[ -n "${targetDomain}" ]] || { echoContent red " ---> 域名不可为空"; return 1; }
+        fi
+        echoContent yellow "  1. 扫描本机已有证书（默认 /root 和 /home，支持自定义目录）"
+        echoContent yellow "  2. 手动指定已有证书与私钥绝对路径"
+        local rebindChoice
+        read -r -p "请选择 [默认 1]:" rebindChoice
+        local bound=false
+        if [[ "${rebindChoice:-1}" == "2" ]]; then
+            promptManualExistingCertificate "${targetDomain}" false && bound=true
+        else
+            scanAndSelectExistingCertificate "${targetDomain}" false && bound=true
+        fi
+        if [[ "${bound}" == true ]]; then
+            reloadCore || return 1
+            if hasManagedNginxConfig && isNginxRunning; then
+                handleNginx reload || return 1
+            fi
+            echoContent green " ---> 证书切换并重载服务完成"
+        fi
+        ;;
+    3)
+        showCertificateDetails
+        ;;
+    *)
+        echoContent red " ---> 选择错误"
+        ;;
+    esac
 }
 
 # Download and validate the new binary before replacing the installed core.
@@ -12678,11 +13295,11 @@ coreVersionManageMenu() {
         singBoxVersionManageMenu 1
     fi
 }
-# 定时任务检查
+# 定时任务与外部钩子检查（RenewTLS / ReloadTLS / UpdateGeo）
 cronFunction() {
-    if [[ "${cronName}" == "RenewTLS" ]]; then
+    if [[ "${cronName}" == "RenewTLS" || "${cronName}" == "ReloadTLS" ]]; then
         renewalTLS
-        exit 0
+        exit $?
     elif [[ "${cronName}" == "UpdateGeo" ]]; then
         [[ "$coreInstallType" == 1 ]] || exit 0
         if ! updateGeoSite >>/etc/v2ray-agent/crontab_updateGeoSite.log 2>&1; then
@@ -14276,7 +14893,7 @@ menu() {
         updateNginxBlog 1
         ;;
     9)
-        renewalTLS 1
+        manageCertificateMenu
         ;;
     10)
         manageCDN 1
