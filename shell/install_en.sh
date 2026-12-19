@@ -14716,23 +14716,13 @@ singBoxVersionManageMenu() {
 menu() {
     cd "$HOME" || exit
     echoContent red "\n=============================================================="
-    echoContent green "Author: mack-a"
+    echoContent green "Original Author: mack-a (Modified Fork, AGPL-3.0)"
     echoContent green " Current version: v3.6.2"
-    echoContent green "Github：https://github.com/mack-a/v2ray-agent"
+    echoContent green "Github: https://github.com/ongkz/v2ray-agent (Upstream: https://github.com/mack-a/v2ray-agent)"
     echoContent green "Description: 8-in-1 coexistence script\c"
     showInstallStatus
     checkWgetShowProgress
-    echoContent red "\n============================ Promotion area================ ============"
-    echoContent red "                                              "
-    echoContent yellow "VPS buying guide "
-    echoContent green "https://www.v2ray-agent.com/archives/1679975663984"
-    echoContent yellow " Annual 10 USD budget VPS AS4837"
-    echoContent green "https://www.v2ray-agent.com/archives/racknerdtao-can-zheng-li-nian-fu-10mei-yuan"
-    echoContent yellow " Premium standard plans DMIT CN2-GIA"
-    echoContent green "https://www.v2ray-agent.com/archives/186cee7b-9459-4e57-b9b2-b07a4f36931c"
-    echoContent yellow "VPS probe : https://ping.v2ray-agent.com/"
-    echoContent red "                                              "
-    echoContent red "=============================================================="
+    echoContent red "\n=============================================================="
     if [[ -n "${coreInstallType}" ]]; then
         echoContent yellow "1.Reinstall"
     else

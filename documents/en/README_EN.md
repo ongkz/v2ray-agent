@@ -69,12 +69,8 @@ The Docker launcher supports Reality Vision, Reality XHTTP, or both modes. After
 *   [From Beginner to Master with the 8-in-1 Script](https://www.v2ray-agent.com/archives/1710141233)
 *   [Quick Script Setup Tutorial](https://www.v2ray-agent.com/archives/1682491479771)
 *   [Script Usage Precautions](https://www.v2ray-agent.com/archives/1679931532764)
-*   [Script Exception Handling](https://www.v2ray-agent.com/archives/1684115970026)   
-*   [VPS Purchasing Guide](https://www.v2ray-agent.com/archives/1679975663984)
-*   [Junk VPS Savior, one-click setup of the latest hysteria2 protocol](https://www.v2ray-agent.com/archives/1697162969693)
-*   [RackNerd Low-cost Unicom AS4837 Package, starting from $10/year](https://www.v2ray-agent.com/archives/racknerdtao-can-zheng-li-nian-fu-10mei-yuan)
-*   [Recommended High-Quality Bandwagon Host Packages](https://www.v2ray-agent.com/archives/2023nian-ban-wa-gong-ji-fang-tui-jian)
-*   [Recommended High-Quality DMIT Packages](https://www.v2ray-agent.com/archives/1679159868033)
+*   [Script Exception Handling](https://www.v2ray-agent.com/archives/1684115970026)
+*   [One-click setup of Hysteria2](https://www.v2ray-agent.com/archives/1697162969693)
 
 ## Community & Support
 
@@ -83,13 +79,6 @@ The Docker launcher supports Reality Vision, Reality XHTTP, or both modes. After
 *   **Feedback:** [Submit an issue](https://github.com/ongkz/v2ray-agent/issues) | [Upstream](https://github.com/mack-a/v2ray-agent)
 *   **X:** [Link](https://x.com/v2rayagent)
 
-## Donation
-
-Thank you for your attention and support for this open source project. If you find this project helpful, you are welcome to donate in the following ways.
-
-*   [Donate by purchasing a VPS](https://www.v2ray-agent.com/categories/vps)
-*   [Donate to me via cryptocurrency](https://www.v2ray-agent.com/1679123834836)
-
 ## License
 
-This project is licensed under the [AGPL-3.0 License](LICENSE).
+Modified from [mack-a/v2ray-agent](https://github.com/mack-a/v2ray-agent) and licensed under the [AGPL-3.0 License](LICENSE).

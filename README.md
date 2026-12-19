@@ -78,12 +78,8 @@ vasmad
 *   [八合一脚本从入门到精通](https://www.v2ray-agent.com/archives/1710141233)
 *   [脚本快速搭建教程](https://www.v2ray-agent.com/archives/1682491479771)
 *   [脚本使用注意事项](https://www.v2ray-agent.com/archives/1679931532764)
-*   [脚本异常处理](https://www.v2ray-agent.com/archives/1684115970026)   
-*   [VPS选购攻略](https://www.v2ray-agent.com/archives/1679975663984)
-*   [垃圾VPS大救星，hysteria2最新协议一键搭建](https://www.v2ray-agent.com/archives/1697162969693)
-*   [RackNerd低价 联通AS4837套餐，年付10美起](https://www.v2ray-agent.com/archives/racknerdtao-can-zheng-li-nian-fu-10mei-yuan)
-*   [搬瓦工优质套餐推荐](https://www.v2ray-agent.com/archives/2023nian-ban-wa-gong-ji-fang-tui-jian)
-*   [DMIT优质套餐推荐](https://www.v2ray-agent.com/archives/1679159868033)
+*   [脚本异常处理](https://www.v2ray-agent.com/archives/1684115970026)
+*   [hysteria2 最新协议一键搭建](https://www.v2ray-agent.com/archives/1697162969693)
 
 ## 社区与支持
 
@@ -92,13 +88,6 @@ vasmad
 *   **反馈:** [提交 issue](https://github.com/ongkz/v2ray-agent/issues) | [上游仓库](https://github.com/mack-a/v2ray-agent)
 *   **X:** [链接](https://x.com/v2rayagent)
 
-## 捐赠
-
-感谢您对开源项目的关注和支持。如果您觉得这个项目对您有帮助，欢迎通过以下方式进行捐赠。
-
-*   [购买VPS捐赠](https://www.v2ray-agent.com/categories/vps)
-*   [通过虚拟币向我捐赠](https://www.v2ray-agent.com/1679123834836)
-
 ## 许可证
 
-本项根据 [AGPL-3.0 许可证](LICENSE) 授权.
+本项基于 [mack-a/v2ray-agent](https://github.com/mack-a/v2ray-agent) 修改，继续根据 [AGPL-3.0 许可证](LICENSE) 授权.
