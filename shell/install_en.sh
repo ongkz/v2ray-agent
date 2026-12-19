@@ -3746,6 +3746,10 @@ issueTLSWithAcme() {
     customSSLEmail
     selectAcmeInstallSSL
 
+    # Unlink existing external symlink first so acme.sh --installcert never overwrites external source files
+    [[ -L "/etc/v2ray-agent/tls/${tlsDomain}.crt" ]] && rm -f "/etc/v2ray-agent/tls/${tlsDomain}.crt"
+    [[ -L "/etc/v2ray-agent/tls/${tlsDomain}.key" ]] && rm -f "/etc/v2ray-agent/tls/${tlsDomain}.key"
+
     if [[ "${installedDNSAPIStatus}" == "true" ]]; then
         sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
     else

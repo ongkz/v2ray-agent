@@ -3782,6 +3782,10 @@ issueTLSWithAcme() {
     customSSLEmail
     selectAcmeInstallSSL
 
+    # 若先前绑定过外部软链证书，先解除软链再安装，避免 acme.sh --installcert 覆盖外部原文件
+    [[ -L "/etc/v2ray-agent/tls/${tlsDomain}.crt" ]] && rm -f "/etc/v2ray-agent/tls/${tlsDomain}.crt"
+    [[ -L "/etc/v2ray-agent/tls/${tlsDomain}.key" ]] && rm -f "/etc/v2ray-agent/tls/${tlsDomain}.key"
+
     if [[ "${installedDNSAPIStatus}" == "true" ]]; then
         sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
     else
