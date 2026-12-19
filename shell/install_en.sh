@@ -80,6 +80,7 @@ checkSystem() {
         upgrade="apk update"
         removeType='apk del'
         nginxConfigPath=/etc/nginx/http.d/
+        nginxDefaultHostConfigPath=/etc/nginx/http.d/
     elif { [[ -f "/etc/issue" ]] && grep -qi "debian" /etc/issue; } || { [[ -f "/proc/version" ]] && grep -qi "debian" /proc/version; } || { [[ -f "/etc/os-release" ]] && grep -qE '^ID="?debian"?$' /etc/os-release; }; then
         release="debian"
         installType='apt -y install'
@@ -279,9 +280,25 @@ initVar() {
     # 	BTPanelStatus=
     # Pagoda domain name
     btDomain=
-    # nginx configuration file path
+    # nginx configuration paths and runtime abstraction (host / docker-managed / docker-existing / docker-bridge-proxy)
+    nginxRuntime=host
+    nginxDockerContainer=
+    nginxDockerImage=nginx:alpine
+    nginxDefaultHostConfigPath=/etc/nginx/conf.d/
     nginxConfigPath=/etc/nginx/conf.d/
     nginxStaticPath=/usr/share/nginx/html/
+    nginxTLSPath=/etc/v2ray-agent/tls
+    nginxContainerStaticPath=/usr/share/nginx/html/
+    nginxContainerTLSPath=/etc/v2ray-agent/tls
+    nginxContainerSubscribePath=/etc/v2ray-agent/subscribe
+    dockerBridgeContainer=
+    dockerBridgeGatewayIP=
+    dockerBridgeIface=
+    bridgeHTTPUpgradePort=
+    bridgeHTTPUpgradeHost=
+    bridgeSubscribePort=
+    bridgeSubscribeHost=
+    certValidationError=
 
     # Is it a preview version?
     prereleaseStatus=false
@@ -375,8 +392,21 @@ normalizeXrayInstallSelection() {
     printf ',%s\n' "${normalized}"
 }
 
+normalizeSingBoxInstallSelection() {
+    local input=${1:-}
+    input=${input// /}
+    local token normalized=
+    IFS=',' read -ra selection <<<"${input}"
+    for token in "${selection[@]}"; do
+        [[ -z "${token}" ]] && continue
+        normalized+="${token},"
+    done
+    printf ',%s\n' "${normalized}"
+}
+
 xraySelectionNeedsNginx() {
-    [[ "${1:-}" =~ ,(0|1|3|4|5), ]]
+    # An empty selection is the full-install sentinel used by xrayCoreInstall.
+    [[ -z "${1:-}" || "${1:-}" =~ ,(0|1|2|3|4|5), ]]
 }
 
 xraySelectionNeedsCustomPort() {
@@ -385,7 +415,80 @@ xraySelectionNeedsCustomPort() {
 }
 
 xraySelectionNeedsCertificate() {
-    [[ "${1:-}" =~ ,(0|1|2|3|4|5|6|11|13|14), ]]
+    [[ -z "${1:-}" || "${1:-}" =~ ,(0|1|2|3|4|5|6|11|13|14), ]]
+}
+
+singBoxSelectionUsesNginxFrontend() {
+    # Empty selection is the full-install sentinel (includes protocol 11).
+    [[ -z "${1:-}" || "${1:-}" =~ ,11, ]]
+}
+
+singBoxSelectionNeedsNginx() {
+    singBoxSelectionUsesNginxFrontend "${1:-}" && [[ "${nginxRuntime:-host}" != "docker-bridge-proxy" ]]
+}
+
+singBoxSelectionNeedsCertificate() {
+    if [[ -z "${1:-}" || "${1:-}" =~ ,(0|1|3|4|6|9|10|13), ]]; then
+        return 0
+    fi
+    if [[ "${1:-}" =~ ,11, ]] && [[ "${nginxRuntime:-host}" != "docker-bridge-proxy" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+selectionNeedsNginx() {
+    local core=${1:-${selectCoreType}}
+    local sel=${2-${selectCustomInstallType}}
+    if [[ "${core}" == "1" ]]; then
+        xraySelectionNeedsNginx "${sel}"
+    elif [[ "${core}" == "2" ]]; then
+        singBoxSelectionNeedsNginx "${sel}"
+    else
+        return 1
+    fi
+}
+
+# Check if TCP port is occupied by another process (outputs listeners and returns 0 if busy, 1 if free)
+isPortInUseByOther() {
+    local checkPortNum=$1
+    local ignorePattern=${2:-}
+    [[ "${checkPortNum}" =~ ^[0-9]+$ ]] || return 1
+
+    local listeners=
+    if command -v lsof >/dev/null 2>&1; then
+        listeners=$(lsof -nP -iTCP:"${checkPortNum}" -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {printf "%s(pid=%s)\n", $1, $2}' | sort -u)
+    elif command -v ss >/dev/null 2>&1; then
+        listeners=$(ss -tlnp "sport = :${checkPortNum}" 2>/dev/null | awk 'NR>1 {print $NF}' | sort -u)
+    fi
+
+    if [[ -n "${ignorePattern}" && -n "${listeners}" ]]; then
+        listeners=$(printf '%s\n' "${listeners}" | grep -Ev "${ignorePattern}" || true)
+    fi
+
+    if [[ -n "${listeners}" ]]; then
+        printf '%s\n' "${listeners}" | paste -sd ',' -
+        return 0
+    fi
+    return 1
+}
+
+# Pick an unused random TCP port
+pickFreeRandomPort() {
+    local minPort=${1:-10000}
+    local maxPort=${2:-30000}
+    local ignorePattern=${3:-}
+    local span=$((maxPort - minPort + 1))
+    local attempts=0 candidate
+    while ((attempts < 30)); do
+        candidate=$((RANDOM % span + minPort))
+        if ! isPortInUseByOther "${candidate}" "${ignorePattern}" >/dev/null; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+        attempts=$((attempts + 1))
+    done
+    return 1
 }
 
 isValidXHTTPTLSPort() {
@@ -616,13 +719,655 @@ readCustomPort() {
     fi
 }
 
+# Load persisted Nginx runtime configuration
+loadNginxRuntimeConfig() {
+    local runtimeFile=/etc/v2ray-agent/nginx_runtime.conf
+    nginxRuntime=host
+    nginxDockerContainer=
+    nginxDockerImage=nginx:alpine
+    nginxConfigPath=${nginxDefaultHostConfigPath:-/etc/nginx/conf.d/}
+    nginxStaticPath=/usr/share/nginx/html/
+    nginxTLSPath=/etc/v2ray-agent/tls
+    nginxContainerStaticPath=/usr/share/nginx/html/
+    nginxContainerTLSPath=/etc/v2ray-agent/tls
+    nginxContainerSubscribePath=/etc/v2ray-agent/subscribe
+    dockerBridgeContainer=
+    dockerBridgeGatewayIP=
+    dockerBridgeIface=
+
+    if [[ -f "${runtimeFile}" ]]; then
+        local k v
+        while IFS='=' read -r k v; do
+            [[ -z "${k}" || "${k}" == \#* ]] && continue
+            case "${k}" in
+            NGINX_RUNTIME) nginxRuntime=${v} ;;
+            NGINX_DOCKER_CONTAINER) nginxDockerContainer=${v} ;;
+            NGINX_DOCKER_IMAGE) [[ -n "${v}" ]] && nginxDockerImage=${v} ;;
+            NGINX_CONF_HOST_DIR) [[ -n "${v}" ]] && nginxConfigPath="${v%/}/" ;;
+            NGINX_HTML_HOST_DIR) [[ -n "${v}" ]] && nginxStaticPath="${v%/}/" ;;
+            NGINX_TLS_HOST_DIR) [[ -n "${v}" ]] && nginxTLSPath="${v%/}" ;;
+            NGINX_HTML_CONTAINER_DIR) [[ -n "${v}" ]] && nginxContainerStaticPath="${v%/}/" ;;
+            NGINX_TLS_CONTAINER_DIR) [[ -n "${v}" ]] && nginxContainerTLSPath="${v%/}" ;;
+            NGINX_SUB_CONTAINER_DIR) [[ -n "${v}" ]] && nginxContainerSubscribePath="${v%/}" ;;
+            DOCKER_BRIDGE_CONTAINER) dockerBridgeContainer=${v} ;;
+            DOCKER_BRIDGE_GATEWAY_IP) dockerBridgeGatewayIP=${v} ;;
+            DOCKER_BRIDGE_IFACE) dockerBridgeIface=${v} ;;
+            esac
+        done <"${runtimeFile}"
+    fi
+    if [[ "${nginxRuntime}" == "host" ]]; then
+        nginxConfigPath=${nginxDefaultHostConfigPath:-/etc/nginx/conf.d/}
+        nginxStaticPath=/usr/share/nginx/html/
+        nginxTLSPath=/etc/v2ray-agent/tls
+        nginxContainerStaticPath=${nginxStaticPath}
+        nginxContainerTLSPath=/etc/v2ray-agent/tls
+        nginxContainerSubscribePath=/etc/v2ray-agent/subscribe
+    fi
+}
+
+saveNginxRuntimeConfig() {
+    mkdir -p /etc/v2ray-agent
+    cat <<EOF >/etc/v2ray-agent/nginx_runtime.conf
+NGINX_RUNTIME=${nginxRuntime}
+NGINX_DOCKER_CONTAINER=${nginxDockerContainer}
+NGINX_DOCKER_IMAGE=${nginxDockerImage}
+NGINX_CONF_HOST_DIR=${nginxConfigPath}
+NGINX_HTML_HOST_DIR=${nginxStaticPath}
+NGINX_TLS_HOST_DIR=${nginxTLSPath}
+NGINX_HTML_CONTAINER_DIR=${nginxContainerStaticPath}
+NGINX_TLS_CONTAINER_DIR=${nginxContainerTLSPath}
+NGINX_SUB_CONTAINER_DIR=${nginxContainerSubscribePath}
+DOCKER_BRIDGE_CONTAINER=${dockerBridgeContainer}
+DOCKER_BRIDGE_GATEWAY_IP=${dockerBridgeGatewayIP}
+DOCKER_BRIDGE_IFACE=${dockerBridgeIface}
+EOF
+}
+
+loadBridgeProxyConfig() {
+    local bridgeFile=/etc/v2ray-agent/nginx_bridge_proxy.conf
+    bridgeHTTPUpgradePort=
+    bridgeHTTPUpgradeHost=
+    bridgeSubscribePort=
+    bridgeSubscribeHost=
+    [[ -f "${bridgeFile}" ]] || return 0
+    local k v
+    while IFS='=' read -r k v; do
+        [[ -z "${k}" || "${k}" == \#* ]] && continue
+        case "${k}" in
+        BRIDGE_HTTPUPGRADE_PORT) bridgeHTTPUpgradePort=${v} ;;
+        BRIDGE_HTTPUPGRADE_HOST) bridgeHTTPUpgradeHost=${v} ;;
+        BRIDGE_SUBSCRIBE_PORT) bridgeSubscribePort=${v} ;;
+        BRIDGE_SUBSCRIBE_HOST) bridgeSubscribeHost=${v} ;;
+        DOCKER_BRIDGE_CONTAINER) [[ -n "${v}" ]] && dockerBridgeContainer=${v} ;;
+        DOCKER_BRIDGE_GATEWAY_IP) [[ -n "${v}" ]] && dockerBridgeGatewayIP=${v} ;;
+        DOCKER_BRIDGE_IFACE) [[ -n "${v}" ]] && dockerBridgeIface=${v} ;;
+        esac
+    done <"${bridgeFile}"
+}
+
+saveBridgeProxyConfig() {
+    mkdir -p /etc/v2ray-agent
+    cat <<EOF >/etc/v2ray-agent/nginx_bridge_proxy.conf
+BRIDGE_HTTPUPGRADE_PORT=${bridgeHTTPUpgradePort}
+BRIDGE_HTTPUPGRADE_HOST=${bridgeHTTPUpgradeHost}
+BRIDGE_SUBSCRIBE_PORT=${bridgeSubscribePort}
+BRIDGE_SUBSCRIBE_HOST=${bridgeSubscribeHost}
+DOCKER_BRIDGE_CONTAINER=${dockerBridgeContainer}
+DOCKER_BRIDGE_GATEWAY_IP=${dockerBridgeGatewayIP}
+DOCKER_BRIDGE_IFACE=${dockerBridgeIface}
+EOF
+}
+
+hasManagedNginxConfig() {
+    [[ "${nginxRuntime}" == "docker-bridge-proxy" ]] && return 1
+    [[ -f "${nginxConfigPath}alone.conf" || -f "${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf" || -f "${nginxConfigPath}subscribe.conf" ]]
+}
+
+hasOtherHostNginxSites() {
+    local dir f base
+    for dir in "${nginxDefaultHostConfigPath:-/etc/nginx/conf.d/}" /etc/nginx/conf.d/ /etc/nginx/http.d/ /etc/nginx/sites-enabled/; do
+        [[ -d "${dir}" ]] || continue
+        for f in "${dir}"*; do
+            [[ -e "${f}" || -L "${f}" ]] || continue
+            [[ -f "${f}" ]] || continue
+            base=${f##*/}
+            case "${base}" in
+            alone.conf | sing_box_VMess_HTTPUpgrade.conf | subscribe.conf | 00-server-names-hash.conf | checkPortOpen.conf | default.conf | default)
+                continue
+                ;;
+            esac
+            return 0
+        done
+    done
+    return 1
+}
+
+isDockerAvailable() {
+    command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1
+}
+
+listRunningDockerNginxContainers() {
+    isDockerAvailable || return 1
+    docker ps --format '{{.Names}}\t{{.Image}}' 2>/dev/null | awk -F '\t' 'tolower($1) ~ /(nginx|openresty|npm|proxy)/ || tolower($2) ~ /(nginx|openresty|nginx-proxy-manager)/ {print $0}'
+}
+
+inspectDockerContainerNetwork() {
+    local container=$1
+    docker inspect -f '{{.HostConfig.NetworkMode}}' "${container}" 2>/dev/null
+}
+
+inspectDockerBridgeGateway() {
+    local container=$1
+    local gw
+    gw=$(docker inspect "${container}" 2>/dev/null | jq -r '.[0].NetworkSettings.Networks // {} | to_entries[] | .value.Gateway // empty' 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+    if [[ -z "${gw}" ]]; then
+        gw=$(docker network inspect bridge 2>/dev/null | jq -r '.[0].IPAM.Config[0].Gateway // empty' 2>/dev/null)
+    fi
+    printf '%s\n' "${gw}"
+}
+
+detectBridgeIfaceByIP() {
+    local gw=$1
+    local iface=
+    if [[ -n "${gw}" ]] && command -v ip >/dev/null 2>&1; then
+        iface=$(ip -o -4 addr show 2>/dev/null | awk -v ip="${gw}" '$4 ~ ("^" ip "/") {print $2; exit}')
+    fi
+    printf '%s\n' "${iface:-docker0}"
+}
+
+findDockerContainerMountSource() {
+    local container=$1
+    local targetsCsv=$2
+    local mountsJson
+    mountsJson=$(docker inspect "${container}" 2>/dev/null | jq -c '.[0].Mounts // []' 2>/dev/null) || return 1
+    local target src
+    IFS=',' read -ra targets <<<"${targetsCsv}"
+    for target in "${targets[@]}"; do
+        [[ -n "${target}" ]] || continue
+        target=${target%/}
+        src=$(printf '%s' "${mountsJson}" | jq -r --arg t "${target}" '.[] | select((.Destination | rtrimstr("/")) == $t and .Type == "bind") | "\(.Source)\t\(.RW)"' 2>/dev/null | head -n 1)
+        if [[ -n "${src}" ]]; then
+            printf '%s\t%s\n' "${src}" "${target}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ensureDockerManagedNginxConfig() {
+    local base=/etc/v2ray-agent/nginx
+    mkdir -p "${base}/conf.d" "${base}/html" "${base}/tls" /etc/v2ray-agent/subscribe
+    cat <<'EOF' >"${base}/nginx.conf"
+user  nginx;
+worker_processes  auto;
+error_log  /var/log/nginx/error.log notice;
+pid        /var/run/nginx.pid;
+
+events {
+    worker_connections  1024;
+}
+
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+    sendfile        on;
+    keepalive_timeout  65;
+    server_names_hash_bucket_size 64;
+    include /etc/nginx/conf.d/*.conf;
+}
+EOF
+}
+
+syncNginxRuntimeCerts() {
+    local targetDomain=${1:-${domain:-${currentHost}}}
+    [[ -n "${targetDomain}" ]] || return 0
+    if [[ "${nginxRuntime}" == "host" || "${nginxRuntime}" == "docker-bridge-proxy" ]]; then
+        return 0
+    fi
+    [[ -n "${nginxTLSPath}" && "${nginxTLSPath}" != "/etc/v2ray-agent/tls" ]] || return 0
+    local srcCrt="/etc/v2ray-agent/tls/${targetDomain}.crt"
+    local srcKey="/etc/v2ray-agent/tls/${targetDomain}.key"
+    [[ -s "${srcCrt}" && -s "${srcKey}" ]] || return 0
+
+    mkdir -p "${nginxTLSPath}" || return 1
+    local tmpCrt tmpKey
+    tmpCrt=$(mktemp "${nginxTLSPath}/.${targetDomain}.crt.XXXXXX") || return 1
+    tmpKey=$(mktemp "${nginxTLSPath}/.${targetDomain}.key.XXXXXX") || { rm -f "${tmpCrt}"; return 1; }
+    if cp -L "${srcCrt}" "${tmpCrt}" && cp -L "${srcKey}" "${tmpKey}"; then
+        chmod 644 "${tmpCrt}" && chmod 600 "${tmpKey}" &&
+            mv -f "${tmpCrt}" "${nginxTLSPath}/${targetDomain}.crt" &&
+            mv -f "${tmpKey}" "${nginxTLSPath}/${targetDomain}.key"
+    else
+        rm -f "${tmpCrt}" "${tmpKey}"
+        return 1
+    fi
+}
+
+allowDockerBridgePort() {
+    local port=$1
+    local iface=${2:-${dockerBridgeIface:-docker0}}
+    [[ -n "${port}" ]] || return 0
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw allow in on "${iface}" to any port "${port}" proto tcp >/dev/null 2>&1 || true
+    elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        firewall-cmd --zone=trusted --add-interface="${iface}" --permanent >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+}
+
+exportDockerBridgeProxySnippets() {
+    local targetMode=${1:-all}
+    local gw=${dockerBridgeGatewayIP}
+    if [[ -z "${gw}" ]]; then
+        if isDockerAvailable; then
+            local candidate
+            candidate=$(listRunningDockerNginxContainers | head -n 1 | cut -f 1)
+            if [[ -n "${candidate}" ]]; then
+                gw=$(inspectDockerBridgeGateway "${candidate}")
+            else
+                gw=$(docker network inspect bridge 2>/dev/null | jq -r '.[0].IPAM.Config[0].Gateway // empty' 2>/dev/null)
+            fi
+        fi
+        gw=${gw:-172.17.0.1}
+    fi
+
+    local snippetDir=/etc/v2ray-agent/docker_nginx_snippets
+    mkdir -p "${snippetDir}"
+    local hostDomain=${domain:-${currentHost:-your.domain.com}}
+    local exported=0
+
+    if [[ "${targetMode}" == "all" || "${targetMode}" == "11" ]] && [[ -f "/etc/v2ray-agent/sing-box/conf/config/11_VMess_HTTPUpgrade_inbounds.json" ]]; then
+        local path11 listen11 port11
+        path11=$(jq -r '.inbounds[0].transport.path // empty' /etc/v2ray-agent/sing-box/conf/config/11_VMess_HTTPUpgrade_inbounds.json 2>/dev/null)
+        listen11=$(jq -r '.inbounds[0].listen // empty' /etc/v2ray-agent/sing-box/conf/config/11_VMess_HTTPUpgrade_inbounds.json 2>/dev/null)
+        port11=$(jq -r '.inbounds[0].listen_port // 31306' /etc/v2ray-agent/sing-box/conf/config/11_VMess_HTTPUpgrade_inbounds.json 2>/dev/null)
+        local upstreamHost=${gw}
+        if [[ "${listen11}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "${listen11}" != "127.0.0.1" && "${listen11}" != "0.0.0.0" ]]; then
+            upstreamHost=${listen11}
+        fi
+        cat <<EOF >"${snippetDir}/sing_box_VMess_HTTPUpgrade.location.conf"
+# Put this snippet inside your existing bridge Docker Nginx 443 server {} block (server_name ${hostDomain};)
+location ${path11:-/${currentPath}} {
+    if (\$http_upgrade != "websocket") {
+        return 444;
+    }
+    proxy_pass http://${upstreamHost}:${port11};
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade \$http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    proxy_set_header Host \$host;
+    proxy_redirect off;
+}
+EOF
+        echoContent skyBlue "\n ---> [sing-box 11 VMess+HTTPUpgrade] Snippet generated: ${snippetDir}/sing_box_VMess_HTTPUpgrade.location.conf"
+        cat "${snippetDir}/sing_box_VMess_HTTPUpgrade.location.conf"
+        exported=$((exported + 1))
+    fi
+
+    if [[ "${targetMode}" == "all" || "${targetMode}" == "ws" ]]; then
+        if [[ -f "/etc/v2ray-agent/sing-box/conf/config/03_VLESS_WS_inbounds.json" ]]; then
+            local p1 path1
+            p1=$(jq -r '.inbounds[0].listen_port // empty' /etc/v2ray-agent/sing-box/conf/config/03_VLESS_WS_inbounds.json 2>/dev/null)
+            path1=$(jq -r '.inbounds[0].transport.path // empty' /etc/v2ray-agent/sing-box/conf/config/03_VLESS_WS_inbounds.json 2>/dev/null)
+            cat <<EOF >"${snippetDir}/sing_box_VLESS_WS.location.conf"
+# Put this snippet inside your existing bridge Docker Nginx 443 server {} block (sing-box VLESS+WS)
+location ${path1} {
+    proxy_pass https://${gw}:${p1};
+    proxy_ssl_server_name on;
+    proxy_ssl_name ${hostDomain};
+    proxy_ssl_verify off;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade \$http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+}
+EOF
+            echoContent skyBlue "\n ---> [sing-box 1 VLESS+WS] Snippet generated: ${snippetDir}/sing_box_VLESS_WS.location.conf"
+            cat "${snippetDir}/sing_box_VLESS_WS.location.conf"
+            exported=$((exported + 1))
+        fi
+        if [[ -f "/etc/v2ray-agent/sing-box/conf/config/05_VMess_WS_inbounds.json" ]]; then
+            local p3 path3
+            p3=$(jq -r '.inbounds[0].listen_port // empty' /etc/v2ray-agent/sing-box/conf/config/05_VMess_WS_inbounds.json 2>/dev/null)
+            path3=$(jq -r '.inbounds[0].transport.path // empty' /etc/v2ray-agent/sing-box/conf/config/05_VMess_WS_inbounds.json 2>/dev/null)
+            cat <<EOF >"${snippetDir}/sing_box_VMess_WS.location.conf"
+# Put this snippet inside your existing bridge Docker Nginx 443 server {} block (sing-box VMess+WS)
+location ${path3} {
+    proxy_pass https://${gw}:${p3};
+    proxy_ssl_server_name on;
+    proxy_ssl_name ${hostDomain};
+    proxy_ssl_verify off;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade \$http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+}
+EOF
+            echoContent skyBlue "\n ---> [sing-box 3 VMess+WS] Snippet generated: ${snippetDir}/sing_box_VMess_WS.location.conf"
+            cat "${snippetDir}/sing_box_VMess_WS.location.conf"
+            exported=$((exported + 1))
+        fi
+    fi
+
+    if [[ "${targetMode}" == "all" || "${targetMode}" == "xhttp" ]] && [[ -f "/etc/v2ray-agent/xray/conf/14_VLESS_XHTTP_TLS_inbounds.json" ]]; then
+        local p14 path14
+        p14=$(jq -r '.inbounds[1].port // empty' /etc/v2ray-agent/xray/conf/14_VLESS_XHTTP_TLS_inbounds.json 2>/dev/null)
+        path14=$(jq -r '.inbounds[0].streamSettings.xhttpSettings.path // empty' /etc/v2ray-agent/xray/conf/14_VLESS_XHTTP_TLS_inbounds.json 2>/dev/null)
+        cat <<EOF >"${snippetDir}/xray_VLESS_XHTTP_TLS.location.conf"
+# Put this snippet inside your existing bridge Docker Nginx 443 server {} block (Xray VLESS+XHTTP+TLS)
+location ${path14} {
+    proxy_pass https://${gw}:${p14};
+    proxy_ssl_server_name on;
+    proxy_ssl_name ${hostDomain};
+    proxy_ssl_verify off;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+}
+EOF
+        echoContent skyBlue "\n ---> [Xray 14 VLESS+XHTTP+TLS] Snippet generated: ${snippetDir}/xray_VLESS_XHTTP_TLS.location.conf"
+        cat "${snippetDir}/xray_VLESS_XHTTP_TLS.location.conf"
+        exported=$((exported + 1))
+    fi
+
+    if [[ "${targetMode}" == "all" || "${targetMode}" == "subscribe" ]] && [[ -d "/etc/v2ray-agent/subscribe" ]]; then
+        cat <<'EOF' >"${snippetDir}/subscribe.location.conf"
+# 1) Mount host /etc/v2ray-agent/subscribe into your Docker Nginx container as /etc/v2ray-agent/subscribe:ro
+# 2) Put this snippet inside your existing bridge Docker Nginx 443 server {} block
+location ~ ^/s/(clashMeta|default|clashMetaProfiles|sing-box|sing-box_profiles)/(.*) {
+    default_type 'text/plain; charset=utf-8';
+    alias /etc/v2ray-agent/subscribe/$1/$2;
+}
+EOF
+        echoContent skyBlue "\n ---> [Subscription /s/] Snippet generated: ${snippetDir}/subscribe.location.conf"
+        cat "${snippetDir}/subscribe.location.conf"
+        exported=$((exported + 1))
+    fi
+
+    if ((exported == 0)); then
+        echoContent yellow " ---> No installed protocols eligible for HTTP location reverse proxy (Note: AnyTLS / Hysteria2 / Vision+Reality cannot be proxied via HTTP location)"
+    else
+        echoContent yellow "\n ---> Tip: If UFW/firewalld blocks container-to-host bridge (${gw}) traffic, allow inbound on your Docker bridge interface; then run docker exec <container> nginx -t && docker exec <container> nginx -s reload."
+    fi
+}
+
+selectNginxRuntime() {
+    local context=${1:-xray}
+    local allowBridgeProxy=false
+    if [[ "${context}" == "singbox11" || "${context}" == "subscribe" ]]; then
+        allowBridgeProxy=true
+    fi
+
+    if ! isDockerAvailable; then
+        nginxRuntime=host
+        nginxConfigPath=${nginxDefaultHostConfigPath:-/etc/nginx/conf.d/}
+        nginxStaticPath=/usr/share/nginx/html/
+        nginxTLSPath=/etc/v2ray-agent/tls
+        nginxContainerStaticPath=${nginxStaticPath}
+        nginxContainerTLSPath=/etc/v2ray-agent/tls
+        nginxContainerSubscribePath=/etc/v2ray-agent/subscribe
+        saveNginxRuntimeConfig
+        return 0
+    fi
+
+    if [[ -n "${lastInstallationConfig}" && -f /etc/v2ray-agent/nginx_runtime.conf ]]; then
+        if [[ "${nginxRuntime}" != "docker-bridge-proxy" || "${allowBridgeProxy}" == true ]]; then
+            return 0
+        fi
+    fi
+
+    local detectedList
+    detectedList=$(listRunningDockerNginxContainers || true)
+
+    while true; do
+        echoContent skyBlue "\n===================== Select Nginx Runtime ====================="
+        if [[ -n "${detectedList}" ]]; then
+            echoContent green "Running Docker Nginx/OpenResty containers detected:"
+            printf '%s\n' "${detectedList}" | awk -F '\t' '{printf "  - %s (%s)\n", $1, $2}'
+        fi
+        echoContent yellow "1. Script-managed Docker Nginx container (v2ray-agent-nginx, --network host, no 80/443 binding) [Recommended]"
+        echoContent yellow "2. Reuse existing Docker Nginx container (requires --network host and writable conf.d bind mount)"
+        echoContent yellow "3. Use/install host native Nginx (auto-avoids default port 80/443)"
+        if [[ "${allowBridgeProxy}" == true ]]; then
+            echoContent yellow "4. Share existing bridge Docker Nginx port 443 (listen on bridge gateway & export location snippet, no extra container)"
+        fi
+        echoContent skyBlue "================================================================"
+
+        local choice
+        read -r -p "Please select [Enter for 1]:" choice || return 1
+        choice=${choice:-1}
+
+        case "${choice}" in
+        1)
+            nginxRuntime=docker-managed
+            nginxDockerContainer=v2ray-agent-nginx
+            nginxDockerImage=${nginxDockerImage:-nginx:alpine}
+            nginxConfigPath=/etc/v2ray-agent/nginx/conf.d/
+            nginxStaticPath=/etc/v2ray-agent/nginx/html/
+            nginxTLSPath=/etc/v2ray-agent/nginx/tls
+            nginxContainerStaticPath=/usr/share/nginx/html/
+            nginxContainerTLSPath=/etc/v2ray-agent/tls
+            nginxContainerSubscribePath=/etc/v2ray-agent/subscribe
+            ensureDockerManagedNginxConfig
+            saveNginxRuntimeConfig
+            echoContent green " ---> Selected script-managed Docker Nginx (${nginxDockerContainer}, zero 80/443 binding)"
+            return 0
+            ;;
+        2)
+            local -a containers=()
+            if [[ -n "${detectedList}" ]]; then
+                while IFS=$'\t' read -r cname _; do
+                    [[ -n "${cname}" ]] && containers+=("${cname}")
+                done <<<"${detectedList}"
+            fi
+            local targetContainer=
+            if ((${#containers[@]} > 0)); then
+                local idx
+                for idx in "${!containers[@]}"; do
+                    echoContent yellow "$((idx + 1)). ${containers[idx]}"
+                done
+                read -r -p "Select container number or enter container name:" targetContainer
+                if [[ "${targetContainer}" =~ ^[0-9]+$ ]] && ((targetContainer >= 1 && targetContainer <= ${#containers[@]})); then
+                    targetContainer=${containers[targetContainer - 1]}
+                fi
+            else
+                read -r -p "Enter existing Docker Nginx container name:" targetContainer
+            fi
+            if [[ -z "${targetContainer}" ]] || ! docker inspect "${targetContainer}" >/dev/null 2>&1; then
+                echoContent red " ---> Container not found: ${targetContainer}"
+                continue
+            fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' "${targetContainer}" 2>/dev/null)" != "true" ]]; then
+                echoContent red " ---> Container ${targetContainer} is not running; start it first"
+                continue
+            fi
+            local netMode
+            netMode=$(inspectDockerContainerNetwork "${targetContainer}")
+            if [[ "${netMode}" != "host" ]]; then
+                echoContent red " ---> Container ${targetContainer} uses network mode [${netMode}] (not host)"
+                echoContent yellow " ---> Bridge containers isolate 127.0.0.1 from the host and cannot share host 127.0.0.1 fallback/upstream ports directly"
+                if [[ "${allowBridgeProxy}" == true ]]; then
+                    echoContent yellow " ---> Recommend [4. Share existing bridge Docker Nginx port 443] or [1. Script-managed Docker Nginx]"
+                else
+                    echoContent yellow " ---> Recommend [1. Script-managed Docker Nginx (zero 80/443 conflict)] or [3. Host native Nginx]"
+                fi
+                continue
+            fi
+
+            local confMount confHost confCont confRW
+            confMount=$(findDockerContainerMountSource "${targetContainer}" "/etc/nginx/conf.d,/etc/nginx/http.d,/usr/local/openresty/nginx/conf/conf.d" || true)
+            if [[ -n "${confMount}" ]]; then
+                IFS=$'\t' read -r confHost confRW confCont <<<"${confMount}"
+                if [[ "${confRW}" != "true" ]]; then
+                    echoContent red " ---> Mounted conf.d directory ${confHost} is read-only"
+                    continue
+                fi
+            else
+                echoContent yellow " ---> Could not auto-detect /etc/nginx/conf.d mount; enter host conf.d path (blank to go back):"
+                read -r -p "Host conf.d directory:" confHost
+                [[ -n "${confHost}" && -d "${confHost}" ]] || { echoContent red " ---> Invalid directory"; continue; }
+            fi
+
+            local htmlMount htmlHost htmlRW htmlCont
+            htmlMount=$(findDockerContainerMountSource "${targetContainer}" "/usr/share/nginx/html,/var/www/html,/usr/local/openresty/nginx/html" || true)
+            if [[ -n "${htmlMount}" ]]; then
+                IFS=$'\t' read -r htmlHost htmlRW htmlCont <<<"${htmlMount}"
+            else
+                htmlHost="${confHost%/}/../v2ray-agent-html"
+                htmlCont="/usr/share/nginx/html"
+                echoContent yellow " ---> No HTML bind mount detected; defaulting container root to ${htmlCont}"
+            fi
+
+            local tlsMount tlsHost tlsRW tlsCont
+            tlsMount=$(findDockerContainerMountSource "${targetContainer}" "/etc/v2ray-agent/tls,/etc/nginx/ssl,/etc/nginx/certs" || true)
+            if [[ -n "${tlsMount}" ]]; then
+                IFS=$'\t' read -r tlsHost tlsRW tlsCont <<<"${tlsMount}"
+            else
+                if [[ "${context}" == "singbox11" || "${context}" == "subscribe" || "${context}" == "all" ]]; then
+                    echoContent yellow " ---> Container has no /etc/v2ray-agent/tls or /etc/nginx/ssl mount; recommend [1] or [4]"
+                    read -r -p "Specify a mounted host/container TLS directory manually? [y/n]:" manualTlsMount
+                    if [[ "${manualTlsMount}" == "y" ]]; then
+                        read -r -p "Host TLS mount directory:" tlsHost
+                        read -r -p "Container TLS directory:" tlsCont
+                        [[ -n "${tlsHost}" && -n "${tlsCont}" ]] || continue
+                    else
+                        continue
+                    fi
+                else
+                    tlsHost=/etc/v2ray-agent/tls
+                    tlsCont=/etc/v2ray-agent/tls
+                fi
+            fi
+
+            local subMount subHost subRW subCont
+            subMount=$(findDockerContainerMountSource "${targetContainer}" "/etc/v2ray-agent/subscribe" || true)
+            if [[ -n "${subMount}" ]]; then
+                IFS=$'\t' read -r subHost subRW subCont <<<"${subMount}"
+            else
+                subCont=/etc/v2ray-agent/subscribe
+            fi
+
+            nginxRuntime=docker-existing
+            nginxDockerContainer=${targetContainer}
+            nginxConfigPath="${confHost%/}/"
+            nginxStaticPath="${htmlHost%/}/"
+            nginxTLSPath="${tlsHost%/}"
+            nginxContainerStaticPath="${htmlCont%/}/"
+            nginxContainerTLSPath="${tlsCont%/}"
+            nginxContainerSubscribePath="${subCont%/}"
+            saveNginxRuntimeConfig
+            echoContent green " ---> Bound existing Docker Nginx container: ${nginxDockerContainer} (conf.d: ${nginxConfigPath}, reload-only, never stopped)"
+            return 0
+            ;;
+        3)
+            nginxRuntime=host
+            nginxDockerContainer=
+            nginxConfigPath=${nginxDefaultHostConfigPath:-/etc/nginx/conf.d/}
+            nginxStaticPath=/usr/share/nginx/html/
+            nginxTLSPath=/etc/v2ray-agent/tls
+            nginxContainerStaticPath=${nginxStaticPath}
+            nginxContainerTLSPath=/etc/v2ray-agent/tls
+            nginxContainerSubscribePath=/etc/v2ray-agent/subscribe
+            saveNginxRuntimeConfig
+            echoContent green " ---> Selected host native Nginx mode"
+            return 0
+            ;;
+        4)
+            if [[ "${allowBridgeProxy}" != true ]]; then
+                echoContent red " ---> Invalid selection"
+                continue
+            fi
+            local bridgeContainer= gwIP= gwIface=
+            local -a bContainers=()
+            if [[ -n "${detectedList}" ]]; then
+                while IFS=$'\t' read -r cname _; do
+                    [[ -n "${cname}" ]] && bContainers+=("${cname}")
+                done <<<"${detectedList}"
+            fi
+            if ((${#bContainers[@]} > 0)); then
+                local idx
+                for idx in "${!bContainers[@]}"; do
+                    echoContent yellow "$((idx + 1)). ${bContainers[idx]}"
+                done
+                read -r -p "Select bridge Docker Nginx container number/name (Enter to skip and input gateway IP):" bridgeContainer
+                if [[ "${bridgeContainer}" =~ ^[0-9]+$ ]] && ((bridgeContainer >= 1 && bridgeContainer <= ${#bContainers[@]})); then
+                    bridgeContainer=${bContainers[bridgeContainer - 1]}
+                fi
+            fi
+            if [[ -n "${bridgeContainer}" ]] && docker inspect "${bridgeContainer}" >/dev/null 2>&1; then
+                gwIP=$(inspectDockerBridgeGateway "${bridgeContainer}")
+            else
+                gwIP=$(docker network inspect bridge 2>/dev/null | jq -r '.[0].IPAM.Config[0].Gateway // empty' 2>/dev/null)
+            fi
+            gwIP=${gwIP:-172.17.0.1}
+            read -r -p "Confirm Docker bridge host gateway IP [Enter for ${gwIP}]:" inputGwIP
+            gwIP=${inputGwIP:-${gwIP}}
+            gwIface=$(detectBridgeIfaceByIP "${gwIP}")
+
+            nginxRuntime=docker-bridge-proxy
+            nginxDockerContainer=
+            dockerBridgeContainer=${bridgeContainer}
+            dockerBridgeGatewayIP=${gwIP}
+            dockerBridgeIface=${gwIface}
+            saveNginxRuntimeConfig
+            saveBridgeProxyConfig
+            echoContent green " ---> Selected shared bridge Docker Nginx mode (gateway: ${dockerBridgeGatewayIP}, iface: ${dockerBridgeIface}, no extra Nginx)"
+            return 0
+            ;;
+        *)
+            echoContent red " ---> Invalid selection, please try again"
+            ;;
+        esac
+    done
+}
+
+getNginxVersion() {
+    case "${nginxRuntime:-host}" in
+    docker-managed)
+        if isDockerAvailable && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${nginxDockerContainer}"; then
+            docker exec "${nginxDockerContainer}" nginx -v 2>&1
+        elif isDockerAvailable; then
+            docker run --rm "${nginxDockerImage}" nginx -v 2>&1
+        fi
+        ;;
+    docker-existing)
+        if isDockerAvailable && [[ -n "${nginxDockerContainer}" ]]; then
+            docker exec "${nginxDockerContainer}" nginx -v 2>&1
+        fi
+        ;;
+    docker-bridge-proxy)
+        printf 'nginx/1.25.0\n'
+        ;;
+    *)
+        nginx -v 2>&1
+        ;;
+    esac
+}
+
 # 读取nginx订阅端口
 readNginxSubscribe() {
     subscribePort=
     subscribeType=https
     subscribeDomain=
+    loadBridgeProxyConfig
     local subscribeConfig="${nginxConfigPath}subscribe.conf"
-    [[ -f "${subscribeConfig}" ]] || return 0
+    if [[ ! -f "${subscribeConfig}" ]]; then
+        if [[ "${nginxRuntime}" == "docker-bridge-proxy" && -n "${bridgeSubscribePort}" ]]; then
+            subscribePort=${bridgeSubscribePort}
+            subscribeDomain=${bridgeSubscribeHost}
+            subscribeType=https
+        fi
+        return 0
+    fi
     grep -q "sing-box" "${subscribeConfig}" || return 0
     subscribePort=$(awk 'BEGIN { RS=";" } { gsub(/#[^\n]*/, ""); for (i=1; i<NF; i++) if ($i == "listen") {
         port=$(i+1); sub(/^.*:/, "", port); if (port ~ /^[0-9]+$/) { print port; exit }
@@ -638,6 +1383,8 @@ readNginxSubscribe() {
 
 # Detect installation method
 readInstallType() {
+    loadNginxRuntimeConfig
+    loadBridgeProxyConfig
     coreInstallType=
     xrayConfigPath=
     ctlPath=
@@ -857,7 +1604,12 @@ readInstallProtocolType() {
             currentInstallProtocolType="${currentInstallProtocolType}11,"
             if [[ "${coreInstallType}" == "2" ]]; then
                 frontingType=11_VMess_HTTPUpgrade_inbounds
-                singBoxVMessHTTPUpgradePort=$(grep 'listen' "${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf" 2>/dev/null | awk '{print $2}')
+                if [[ -f "${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf" ]]; then
+                    singBoxVMessHTTPUpgradePort=$(grep 'listen' "${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf" 2>/dev/null | awk '{print $2}')
+                fi
+                if [[ -z "${singBoxVMessHTTPUpgradePort}" && -n "${bridgeHTTPUpgradePort}" ]]; then
+                    singBoxVMessHTTPUpgradePort=${bridgeHTTPUpgradePort}
+                fi
             fi
         fi
         if echo "${row##*/}" | grep -q socks5_inbounds; then
@@ -1213,8 +1965,15 @@ readConfigHostPathUUID() {
         if [[ -n "${frontingType}" ]]; then
             currentHost=$(jq -r .inbounds[0].tls.server_name ${configPath}${frontingType}.json)
             if echo ${currentInstallProtocolType} | grep -q ",11," && [[ "${currentHost}" == "null" ]]; then
-                currentHost=$(grep 'server_name' "${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf" 2>/dev/null | awk '{print $2}')
-                currentHost=${currentHost//;/}
+                if [[ -f "${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf" ]]; then
+                    currentHost=$(grep 'server_name' "${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf" 2>/dev/null | awk '{print $2}')
+                    currentHost=${currentHost//;/}
+                else
+                    currentHost=
+                fi
+                if [[ -z "${currentHost}" && -n "${bridgeHTTPUpgradeHost}" ]]; then
+                    currentHost=${bridgeHTTPUpgradeHost}
+                fi
             fi
             currentUUID=$(jq -r '.inbounds[0].users[0] | .uuid // .password // empty' "${configPath}${frontingType}.json")
             currentClients=$(jq -r .inbounds[0].users "${configPath}${frontingType}.json")
@@ -1431,7 +2190,8 @@ reinstallCoreConfig() (
     local oldCore=xray oldHandler=handleXray handler=handleSingBox cleanup=xrayDel
     local oldHyPort=${xrayHysteria2Port:-${singBoxHysteria2Port}} oldTuicPort=${singBoxTuicPort}
     local httpUpgrade="${nginxConfigPath:?}sing_box_VMess_HTTPUpgrade.conf"
-    local files=("$root/socks5/routes.json" "$httpUpgrade")
+    local bridgeProxyConf="$root/nginx_bridge_proxy.conf"
+    local files=("$root/socks5/routes.json" "$httpUpgrade" "$bridgeProxyConf")
     case "$core" in
     xray)
         oldCore=sing-box oldHandler=handleSingBox handler=handleXray cleanup=singBoxDel
@@ -1486,6 +2246,11 @@ reinstallCoreConfig() (
     "$handler" stop transaction || return 1
     if [[ "$core" == xray || ( "$mode" != all && "$selectCustomInstallType" != *,11,* ) ]]; then
         rm -f "$httpUpgrade" || return 1
+        if [[ -f "$bridgeProxyConf" ]]; then
+            bridgeHTTPUpgradePort=
+            bridgeHTTPUpgradeHost=
+            saveBridgeProxyConfig
+        fi
     fi
     if [[ "$core" == xray ]]; then
         initXrayConfig "$mode" "$step" || return 1
@@ -1680,52 +2445,57 @@ installTools() {
         fi
     fi
 
-    # 检测nginx版本，并提供是否卸载的选项
-    if echo "${selectCustomInstallType}" | grep -qwE ",7,|,8,|,7,8,|,12,|,7,12,"; then
-        echoContent green " ---> Detected services that do not depend on Nginx, skip installation"
+    # Determine Nginx requirement accurately by selected core/protocols (with Docker Nginx support)
+    local needNginxFrontend=false
+    local nginxSelectContext=xray
+    if [[ "${selectCoreType}" == "1" ]]; then
+        if xraySelectionNeedsNginx "${selectCustomInstallType}"; then
+            needNginxFrontend=true
+            nginxSelectContext=xray
+        fi
+    elif [[ "${selectCoreType}" == "2" ]]; then
+        if singBoxSelectionUsesNginxFrontend "${selectCustomInstallType}"; then
+            needNginxFrontend=true
+            nginxSelectContext=singbox11
+        fi
+    fi
+
+    if [[ "${needNginxFrontend}" != true ]]; then
+        echoContent green " ---> Detected services that do not depend on Nginx, skipping installation"
     else
-        if ! command -v nginx >/dev/null 2>&1; then
-            echoContent green " ---> Install nginx"
-            installNginxTools || return 1
+        selectNginxRuntime "${nginxSelectContext}" || return 1
+        if [[ "${nginxRuntime}" == "docker-bridge-proxy" ]]; then
+            echoContent green " ---> Sharing existing bridge Docker Nginx (reverse-proxy mode), skipping host Nginx installation"
+        elif [[ "${nginxRuntime}" == "docker-managed" ]]; then
+            echoContent green " ---> Preparing script-managed Docker Nginx image (${nginxDockerImage})"
+            docker pull "${nginxDockerImage}" >/dev/null 2>&1 || true
+            ensureDockerManagedNginxConfig
+        elif [[ "${nginxRuntime}" == "docker-existing" ]]; then
+            echoContent green " ---> Using existing Docker Nginx container (${nginxDockerContainer}), skipping host Nginx installation"
         else
-            local nginxMajor nginxMinor
-            nginxVersion=$(nginx -v 2>&1) || nginxVersion=
-            read -r nginxMajor nginxMinor < <(printf '%s\n' "${nginxVersion}" | sed -nE 's@^.*nginx/([0-9]+)\.([0-9]+).*@\1 \2@p')
-            if ! [[ "${nginxMajor}" =~ ^[0-9]+$ && "${nginxMinor}" =~ ^[0-9]+$ ]]; then
-                echoContent yellow " ---> Unable to read Nginx version reliably; skipping version-based reinstallation"
-            elif (( nginxMajor < 1 || (nginxMajor == 1 && nginxMinor < 14) )); then
-                read -r -p "Read that the current Nginx version does not support gRPC, which will cause the installation to fail. Do you want to uninstall Nginx and reinstall it? [y/n]:" unInstallNginxStatus
-                if [[ "${unInstallNginxStatus}" == "y" ]]; then
-                    ${removeType} nginx >/dev/null 2>&1
-                    echoContent yellow " ---> nginx uninstall completed"
-                    echoContent green " ---> Install nginx"
-                    installNginxTools >/dev/null 2>&1 || return 1
-                else
-                    exit 0
+            if ! command -v nginx >/dev/null 2>&1; then
+                echoContent green " ---> Install nginx"
+                installNginxTools || return 1
+            else
+                local nginxMajor nginxMinor
+                nginxVersion=$(nginx -v 2>&1) || nginxVersion=
+                read -r nginxMajor nginxMinor < <(printf '%s\n' "${nginxVersion}" | sed -nE 's@^.*nginx/([0-9]+)\.([0-9]+).*@\1 \2@p')
+                if ! [[ "${nginxMajor}" =~ ^[0-9]+$ && "${nginxMinor}" =~ ^[0-9]+$ ]]; then
+                    echoContent yellow " ---> Unable to read Nginx version reliably; skipping version-based reinstallation"
+                elif (( nginxMajor < 1 || (nginxMajor == 1 && nginxMinor < 14) )); then
+                    read -r -p "Read that the current Nginx version does not support gRPC, which will cause the installation to fail. Do you want to uninstall Nginx and reinstall it? [y/n]:" unInstallNginxStatus
+                    if [[ "${unInstallNginxStatus}" == "y" ]]; then
+                        ${removeType} nginx >/dev/null 2>&1
+                        echoContent yellow " ---> nginx uninstall completed"
+                        echoContent green " ---> Install nginx"
+                        installNginxTools >/dev/null 2>&1 || return 1
+                    else
+                        exit 0
+                    fi
                 fi
             fi
         fi
     fi
-
-    #    if ! command -v semanage >/dev/null 2>&1 && [[ "${release}" == "centos" ]]; then
-    #        if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" == "Enforcing" ]; then
-    #            if [[ "${centosVersion}" == "7" ]]; then
-    #                policyCoreUtils="policycoreutils-python"
-    #            elif [[ "${centosVersion}" == "8" || "${centosVersion}" == "9" || "${centosVersion}" == "10" ]]; then
-    #                policyCoreUtils="policycoreutils-python-utils"
-    #            fi
-    #
-    #            if [[ -n "${policyCoreUtils}" ]]; then
-    #                ${installType} bash-completion >/dev/null 2>&1
-    #                ${installType} ${policyCoreUtils} >/dev/null 2>&1
-    #            fi
-    #            if [[ -n $(which semanage) ]]; then
-    #                semanage port -a -t http_port_t -p tcp 31300
-    #            fi
-    #        fi
-    #    fi
-
-    # Detect nginx version and provide the option of uninstalling it
 
     if [[ "${selectCustomInstallType}" == "7" ]]; then
         echoContent green " ---> Detected services that do not depend on certificates, skip installation"
@@ -1799,13 +2569,21 @@ gpgkey=https://nginx.org/keys/nginx_signing.key
 module_hotfixes=true
 EOF
         sudo yum-config-manager --enable nginx-mainline >/dev/null 2>&1
-    elif [[ "${release}" == "alpine" ]]; then
-        rm "${nginxConfigPath}default.conf"
     fi
     if ! ${installType} nginx >/dev/null 2>&1; then
-        echoContent red " ---> Nginx installation failed"
-        return 1
+        if [[ "${release}" == "debian" || "${release}" == "ubuntu" ]] && command -v nginx >/dev/null 2>&1 && isPortInUseByOther 80 "nginx" >/dev/null; then
+            echoContent yellow " ---> Port 80 is occupied; removing stock Nginx default port-80 site and completing configuration"
+            removeNginxDefaultConf
+            if ! dpkg --configure -a >/dev/null 2>&1; then
+                echoContent red " ---> Nginx installation failed"
+                return 1
+            fi
+        else
+            echoContent red " ---> Nginx installation failed"
+            return 1
+        fi
     fi
+    removeNginxDefaultConf
     bootStartup nginx || return 1
 }
 
@@ -1886,7 +2664,46 @@ checkDNSIP() {
         echoContent green " ---> Domain name IP verification passed"
     fi
 }
-# Check the actual open status of the port
+# Build lightweight socat HTTP port-check responder
+buildPortCheckResponderScript() {
+    local targetFile=$1
+    cat <<'EOF' >"${targetFile}"
+#!/usr/bin/env bash
+IFS= read -r reqLine || exit 0
+reqLine=${reqLine%$'\r'}
+reqPath=$(printf '%s' "${reqLine}" | awk '{print $2}')
+reqPath=${reqPath%%\?*}
+reqXff=
+while IFS= read -r hdr; do
+    hdr=${hdr%$'\r'}
+    [[ -z "${hdr}" ]] && break
+    if printf '%s' "${hdr}" | grep -qiE '^x-forwarded-for:[[:space:]]*'; then
+        reqXff=$(printf '%s' "${hdr}" | sed -E 's/^[^:]+:[[:space:]]*//')
+    fi
+done
+peerIp=${SOCAT_PEERADDR:-}
+peerIp=${peerIp#::ffff:}
+if [[ "${reqPath}" == "/checkPort" ]]; then
+    body="fjkvymb6len"
+    printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#body}" "${body}"
+elif [[ "${reqPath}" == "/ip" ]]; then
+    if [[ -n "${reqXff}" && -n "${peerIp}" ]]; then
+        body="${reqXff}, ${peerIp}"
+    elif [[ -n "${reqXff}" ]]; then
+        body="${reqXff}"
+    else
+        body="${peerIp}"
+    fi
+    printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#body}" "${body}"
+else
+    body="not found"
+    printf 'HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#body}" "${body}"
+fi
+EOF
+    chmod 700 "${targetFile}"
+}
+
+# Check the actual open status of the port using socat (no Nginx or port-80 involvement)
 checkPortOpen() {
     handleSingBox stop >/dev/null 2>&1
     handleXray stop >/dev/null 2>&1
@@ -1897,61 +2714,93 @@ checkPortOpen() {
     allowPort "${port}"
 
     if [[ -z "${btDomain}" ]]; then
+        local occupier=
+        if occupier=$(isPortInUseByOther "${port}" "xray|sing-box"); then
+            echoContent red " ---> Port ${port} is occupied by [${occupier}], aborting port check"
+            return 1
+        fi
+        if ! command -v socat >/dev/null 2>&1; then
+            echoContent red " ---> socat not found, cannot check port; please install socat"
+            return 1
+        fi
 
-        if ! handleNginx stop; then
-            echoContent red " ---> Failed to stop Nginx, aborting port check"
-            return 1
-        fi
-    #Initialize nginx configuration
-        touch ${nginxConfigPath}checkPortOpen.conf
-        local listenIPv6PortConfig=
+        local responder
+        responder=$(mktemp /tmp/v2ray-agent-portcheck.XXXXXX) || return 1
+        buildPortCheckResponderScript "${responder}" || { rm -f "${responder}"; return 1; }
 
-        if [[ -n $(curl -s -6 -m 4 http://www.cloudflare.com/cdn-cgi/trace | grep "ip" | cut -d "=" -f 2) ]]; then
-            listenIPv6PortConfig="listen [::]:${port};"
+        local hasIPv6=false
+        if [[ "${ipType}" == "6" ]] || [[ -n $(curl -s -6 -m 4 http://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep "ip" | cut -d "=" -f 2) ]]; then
+            hasIPv6=true
         fi
-        cat <<EOF >${nginxConfigPath}checkPortOpen.conf
-server {
-    listen ${port};
-    ${listenIPv6PortConfig}
-    server_name ${domain};
-    location /checkPort {
-        return 200 'fjkvymb6len';
-    }
-    location /ip {
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header REMOTE-HOST \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        default_type text/plain;
-        return 200 \$proxy_add_x_forwarded_for;
-    }
-}
-EOF
-        if ! handleNginx start; then
-            rm -f "${nginxConfigPath}checkPortOpen.conf"
-            echoContent red " ---> Nginx failed to start, cannot check port; check service logs and port usage"
+
+        local probeOutput
+        probeOutput=$(
+            set +e
+            local pid4= pid6=
+            cleanupProbe() {
+                [[ -n "${pid4}" ]] && kill "${pid4}" >/dev/null 2>&1
+                [[ -n "${pid6}" ]] && kill "${pid6}" >/dev/null 2>&1
+                wait >/dev/null 2>&1
+                rm -f "${responder}"
+            }
+            trap cleanupProbe EXIT HUP INT TERM
+
+            socat "TCP4-LISTEN:${port},reuseaddr,fork" "SYSTEM:${responder}" >/dev/null 2>&1 &
+            pid4=$!
+            if [[ "${hasIPv6}" == true ]]; then
+                socat "TCP6-LISTEN:${port},ipv6only=1,reuseaddr,fork" "SYSTEM:${responder}" >/dev/null 2>&1 &
+                pid6=$!
+            fi
+
+            local ready=false tries=0
+            while ((tries < 20)); do
+                local alive=false
+                if [[ -n "${pid4}" ]] && kill -0 "${pid4}" 2>/dev/null; then alive=true; fi
+                if [[ -n "${pid6}" ]] && kill -0 "${pid6}" 2>/dev/null; then alive=true; fi
+                if [[ "${alive}" == false ]]; then
+                    break
+                fi
+                if isPortInUseByOther "${port}" >/dev/null 2>&1; then
+                    ready=true
+                    break
+                fi
+                sleep 0.1
+                tries=$((tries + 1))
+            done
+
+            if [[ "${ready}" != true ]]; then
+                printf '__PROBE_BIND_FAILED__\n'
+                exit 1
+            fi
+
+            local rCheck rIp
+            rCheck=$(curl -s -m 10 "http://${domain}:${port}/checkPort")
+            rIp=$(curl -s -m 10 "http://${domain}:${port}/ip")
+            printf '%s\n%s\n' "${rCheck}" "${rIp}"
+        )
+        local probeExit=$?
+        rm -f "${responder}"
+
+        if [[ "${probeExit}" -ne 0 || "${probeOutput}" == "__PROBE_BIND_FAILED__" ]]; then
+            echoContent red " ---> Failed to start temporary port-check service (socat); check port ${port} availability"
             return 1
         fi
-        # 检查域名+端口的开放
-        checkPortOpenResult=$(curl -s -m 10 "http://${domain}:${port}/checkPort")
-        localIP=$(curl -s -m 10 "http://${domain}:${port}/ip")
-        rm -f "${nginxConfigPath}checkPortOpen.conf"
-        if ! handleNginx stop; then
-            echoContent red " ---> Failed to stop the port-check service, aborting port check"
-            return 1
-        fi
+
+        checkPortOpenResult=$(printf '%s\n' "${probeOutput}" | sed -n '1p')
+        localIP=$(printf '%s\n' "${probeOutput}" | sed -n '2p')
+
         if [[ "${checkPortOpenResult}" == "fjkvymb6len" ]]; then
-            echoContent green " ---> Detected that ${port} port is open"
+            echoContent green " ---> Detected that port ${port} is open"
         else
-            echoContent green " ---> No open ${port} port detected, exit installation"
+            echoContent green " ---> Port ${port} is not reachable, exiting installation"
             if echo "${checkPortOpenResult}" | grep -q "cloudflare"; then
-                echoContent yellow " ---> Please close the cloud and wait three minutes to try again"
+                echoContent yellow " ---> Please turn off Cloudflare orange cloud proxy and wait three minutes before retrying"
             else
                 if [[ -z "${checkPortOpenResult}" ]]; then
-                    echoContent red " ---> Please check if there is a web firewall, such as Oracle and other cloud service providers"
-                    echoContent red " ---> Check whether you have installed nginx and there are configuration conflicts. You can try DD pure system and try again"
+                    echoContent red " ---> Please check cloud security groups / firewall rules (e.g., Oracle Cloud)"
+                    echoContent red " ---> Verify DNS resolution and ensure port ${port} is reachable"
                 else
-                    echoContent red " ---> Error log: ${checkPortOpenResult}, please submit feedback on this error log through issues"
+                    echoContent red " ---> Error log: ${checkPortOpenResult}"
                 fi
             fi
             exit 0
@@ -1960,13 +2809,9 @@ EOF
     fi
 }
 
-# Initialize Nginx application certificate configuration
+# Initialize domain and TLS prerequisites without unconditionally stopping host Nginx
 initTLSNginxConfig() {
-    if ! handleNginx stop; then
-        echoContent red " ---> Failed to stop Nginx; cannot initialize TLS configuration"
-        return 1
-    fi
-    echoContent skyBlue "\nProgress $1/${totalProgress}: Initializing Nginx application certificate configuration"
+    echoContent skyBlue "\nProgress $1/${totalProgress}: Initializing domain and TLS configuration"
     if [[ -n "${currentHost}" && -z "${lastInstallationConfig}" ]]; then
         echo
         read -r -p "Read the last installation record. Do you want to use the domain name from the last installation? [y/n]:" historyDomainStatus
@@ -1988,37 +2833,82 @@ initTLSNginxConfig() {
 
     if [[ -z ${domain} ]]; then
         echoContent red "Domain name cannot be empty--->"
-        initTLSNginxConfig 3 || return 1
+        initTLSNginxConfig "$1" || return 1
     else
         dnsTLSDomain=$(echo "${domain}" | awk -F "." '{$1="";print $0}' | sed 's/^[[:space:]]*//' | sed 's/ /./g')
         if [[ "${selectCoreType}" == "1" ]] && xraySelectionNeedsCustomPort "${selectCustomInstallType}"; then
             customPortFunction || return 1
         fi
-        # 修改配置
-        if ! handleNginx stop; then
-            echoContent red " ---> Failed to stop Nginx; cannot continue initializing TLS configuration"
-            return 1
+    fi
+}
+
+# Safely remove unmodified stock Nginx default port-80 sites (host mode only; never touches custom vhosts)
+removeNginxDefaultConf() {
+    [[ "${nginxRuntime:-host}" == "host" ]] || return 0
+
+    local defaultConf="${nginxConfigPath}default.conf"
+    if [[ -f "${defaultConf}" ]]; then
+        if { [[ "$(grep -c "server_name" <"${defaultConf}")" == "1" ]] && grep -qE 'server_name[[:space:]]+localhost;' "${defaultConf}"; } ||
+            { grep -qE 'listen[[:space:]]+80[[:space:]]+default_server;' "${defaultConf}" && grep -q 'return 404;' "${defaultConf}" && ! grep -qE 'proxy_pass|ssl_certificate' "${defaultConf}"; }; then
+            echoContent green " ---> Removing unmodified stock Nginx default port-80 config (${defaultConf})"
+            rm -f "${defaultConf}" >/dev/null 2>&1
+        fi
+    fi
+
+    local debianDefault=/etc/nginx/sites-enabled/default
+    if [[ -L "${debianDefault}" ]] && [[ "$(readlink -f "${debianDefault}" 2>/dev/null)" == "/etc/nginx/sites-available/default" ]]; then
+        if grep -q 'default_server' "${debianDefault}" 2>/dev/null &&
+            grep -qE 'server_name[[:space:]]+_;' "${debianDefault}" 2>/dev/null &&
+            ! grep -qE '^[[:space:]]*(proxy_pass|ssl_certificate)[[:space:]]' "${debianDefault}" 2>/dev/null; then
+            echoContent green " ---> Disabling unmodified Debian/Ubuntu default port-80 site (${debianDefault})"
+            rm -f "${debianDefault}" >/dev/null 2>&1
         fi
     fi
 }
 
-# Delete nginx default configuration
-removeNginxDefaultConf() {
-    if [[ -f ${nginxConfigPath}default.conf ]]; then
-        if [[ "$(grep -c "server_name" <${nginxConfigPath}default.conf)" == "1" ]] && [[ "$(grep -c "server_name  localhost;" <${nginxConfigPath}default.conf)" == "1" ]]; then
-            echoContent green " ---> Delete Nginx default configuration"
-            rm -rf ${nginxConfigPath}default.conf >/dev/null 2>&1
+ensureNginxServerNamesHashBucketSize() {
+    if [[ "${nginxRuntime:-host}" == "docker-managed" || "${nginxRuntime:-host}" == "docker-bridge-proxy" ]]; then
+        return 0
+    fi
+    local nginxMainConf=/etc/nginx/nginx.conf
+    local nginxHashConf=${nginxConfigPath}00-server-names-hash.conf
+
+    if [[ "${nginxRuntime:-host}" == "docker-existing" ]]; then
+        if [[ -n "${nginxDockerContainer}" ]] && docker exec "${nginxDockerContainer}" grep -Eq '^[[:space:]]*server_names_hash_bucket_size[[:space:]]+' /etc/nginx/nginx.conf 2>/dev/null; then
+            return 0
         fi
+        if [[ -d "${nginxConfigPath}" ]] && grep -RqsE '^[[:space:]]*server_names_hash_bucket_size[[:space:]]+' "${nginxConfigPath}"; then
+            return 0
+        fi
+        [[ -d "${nginxConfigPath}" ]] && printf '%s\n' 'server_names_hash_bucket_size 64;' >"${nginxHashConf}"
+        return 0
+    fi
+
+    if [[ -f "${nginxMainConf}" ]] && grep -Eq '^[[:space:]]*server_names_hash_bucket_size[[:space:]]+' "${nginxMainConf}"; then
+        return 0
+    fi
+    if [[ -d "${nginxConfigPath}" ]] && grep -RqsE '^[[:space:]]*server_names_hash_bucket_size[[:space:]]+' "${nginxConfigPath}"; then
+        return 0
+    fi
+
+    if [[ "${nginxConfigPath}" == "/etc/nginx/conf.d/" || "${nginxConfigPath}" == "/etc/nginx/http.d/" ]] && [[ -d "${nginxConfigPath}" ]]; then
+        printf '%s\n' 'server_names_hash_bucket_size 64;' >"${nginxHashConf}"
     fi
 }
+
 # Modify nginx redirection configuration
 updateRedirectNginxConf() {
+    [[ "${nginxRuntime:-host}" == "docker-bridge-proxy" ]] && return 0
+    mkdir -p "${nginxConfigPath}" "${nginxStaticPath}"
+    removeNginxDefaultConf
+    ensureNginxServerNamesHashBucketSize
     local redirectDomain=
     redirectDomain=${domain}:${port}
+    local confRoot=${nginxContainerStaticPath:-${nginxStaticPath}}
 
     local nginxH2Conf=
     nginxH2Conf="listen 127.0.0.1:31302 http2 so_keepalive=on proxy_protocol;"
-    nginxVersion=$(nginx -v 2>&1)
+    nginxVersion=$(getNginxVersion)
 
     if echo "${nginxVersion}" | grep -q "1.25" && [[ $(echo "${nginxVersion}" | awk -F "[.]" '{print $3}') -gt 0 ]] || [[ $(echo "${nginxVersion}" | awk -F "[.]" '{print $2}') -gt 25 ]]; then
         nginxH2Conf="listen 127.0.0.1:31302 so_keepalive=on proxy_protocol;http2 on;"
@@ -2038,7 +2928,7 @@ EOF
 server {
 	${nginxH2Conf}
 	server_name ${domain};
-	root ${nginxStaticPath};
+	root ${confRoot};
 
     set_real_ip_from 127.0.0.1;
     real_ip_header proxy_protocol;
@@ -2080,7 +2970,7 @@ server {
     real_ip_header proxy_protocol;
 
 	server_name ${domain};
-	root ${nginxStaticPath};
+	root ${confRoot};
 
 	location /${currentPath}grpc {
 		client_max_body_size 0;
@@ -2106,7 +2996,7 @@ server {
     real_ip_header proxy_protocol;
 
     server_name ${domain};
-	root ${nginxStaticPath};
+	root ${confRoot};
 
 	location /${currentPath}trojangrpc {
 		client_max_body_size 0;
@@ -2133,7 +3023,7 @@ server {
     real_ip_header proxy_protocol;
 
 	server_name ${domain};
-	root ${nginxStaticPath};
+	root ${confRoot};
 
 	location / {
 	}
@@ -2149,36 +3039,42 @@ server {
 	set_real_ip_from 127.0.0.1;
 	real_ip_header proxy_protocol;
 
-	root ${nginxStaticPath};
+	root ${confRoot};
 	location / {
 	}
 }
 EOF
-    handleNginx stop
 }
 # singbox Nginx config
 singBoxNginxConfig() {
+    [[ "${nginxRuntime:-host}" == "docker-bridge-proxy" ]] && return 0
+    mkdir -p "${nginxConfigPath}" "${nginxStaticPath}"
+    removeNginxDefaultConf
+    ensureNginxServerNamesHashBucketSize
+    syncNginxRuntimeCerts "${domain}"
     local type=$1
     local port=$2
+    local confRoot=${nginxContainerStaticPath:-${nginxStaticPath}}
+    local confTlsDir=${nginxContainerTLSPath:-/etc/v2ray-agent/tls}
 
     local nginxH2Conf=
     nginxH2Conf="listen ${port} http2 so_keepalive=on ssl;"
-    nginxVersion=$(nginx -v 2>&1)
+    nginxVersion=$(getNginxVersion)
 
     local singBoxNginxSSL=
-    singBoxNginxSSL="ssl_certificate /etc/v2ray-agent/tls/${domain}.crt;ssl_certificate_key /etc/v2ray-agent/tls/${domain}.key;"
+    singBoxNginxSSL="ssl_certificate ${confTlsDir}/${domain}.crt;ssl_certificate_key ${confTlsDir}/${domain}.key;"
 
     if echo "${nginxVersion}" | grep -q "1.25" && [[ $(echo "${nginxVersion}" | awk -F "[.]" '{print $3}') -gt 0 ]] || [[ $(echo "${nginxVersion}" | awk -F "[.]" '{print $2}') -gt 25 ]]; then
         nginxH2Conf="listen ${port} so_keepalive=on ssl;http2 on;"
     fi
 
     if echo "${selectCustomInstallType}" | grep -q ",11," || [[ "$1" == "all" ]]; then
-        cat <<EOF >>${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf
+        cat <<EOF >${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf
 server {
 	${nginxH2Conf}
 
 	server_name ${domain};
-	root ${nginxStaticPath};
+	root ${confRoot};
     ${singBoxNginxSSL}
 
     ssl_protocols              TLSv1.2 TLSv1.3;
@@ -2381,7 +3277,7 @@ acmeInstallSSL() {
         sudo "$HOME/.acme.sh/acme.sh" --issue -d "${tlsDomain}" --standalone -k ec-384 --server "${sslType}" "${sslOptions[@]}" 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
     fi
 }
-# Custom port
+# Custom port (auto-detects port 443 or custom port collisions and suggests free port)
 customPortFunction() {
     local historyCustomPortStatus=
     if [[ -n "${customPort}" || -n "${currentPort}" ]]; then
@@ -2398,41 +3294,50 @@ customPortFunction() {
     fi
     if [[ -z "${currentPort}" ]] || [[ "${historyCustomPortStatus}" != "y" ]]; then
         echo
-        if [[ -n "${btDomain}" ]]; then
-            echoContent yellow "Please enter the port [cannot be the same as the BT Panel port, press Enter to be random]"
-            read -r -p "port:" port
-            if [[ -z "${port}" ]]; then
-                port=$((RANDOM % 20001 + 10000))
-            fi
-        else
-            echo
-            echoContent yellow "Please enter the port [default: 443], you can customize the port [press Enter to use the default]"
-            read -r -p "port:" port
-            if [[ -z "${port}" ]]; then
-                port=443
-            fi
-            if [[ "${port}" == "${xrayVLESSRealityPort}" ]]; then
-                handleXray stop
-            fi
-        fi
-
-        if [[ -n "${port}" ]]; then
-            if ((port >= 1 && port <= 65535)); then
-                allowPort "${port}"
-                echoContent yellow "\n ---> Port: ${port}"
-                if [[ -z "${btDomain}" ]]; then
-                    checkDNSIP "${domain}"
-                    removeNginxDefaultConf
-                    checkPortOpen "${port}" "${domain}" || return 1
+        while true; do
+            if [[ -n "${btDomain}" ]]; then
+                echoContent yellow "Please enter the port [cannot be the same as the BT Panel/1Panel port, press Enter for random]"
+                read -r -p "port:" port || return 1
+                if [[ -z "${port}" ]]; then
+                    port=$(pickFreeRandomPort 10000 30000 "xray|sing-box" || echo $((RANDOM % 20001 + 10000)))
                 fi
             else
-                echoContent red " ---> Port input error"
-                exit 0
+                local defaultPort=443
+                local occ443=
+                if occ443=$(isPortInUseByOther 443 "xray|sing-box"); then
+                    defaultPort=$(pickFreeRandomPort 10000 30000 "xray|sing-box" || echo $((RANDOM % 20001 + 10000)))
+                    echoContent yellow " ---> Port 443 is occupied by [${occ443}]; defaulting to free random port: ${defaultPort}"
+                    echoContent yellow "Please enter the port [default: ${defaultPort}], or enter any other free port [Enter for default]"
+                else
+                    echoContent yellow "Please enter the port [default: 443], you can customize the port [press Enter to use the default]"
+                fi
+                read -r -p "port:" port || return 1
+                if [[ -z "${port}" ]]; then
+                    port=${defaultPort}
+                fi
+                if [[ "${port}" == "${xrayVLESSRealityPort}" ]]; then
+                    handleXray stop
+                fi
             fi
-        else
-            echoContent red " ---> Port cannot be empty"
-            exit 0
-        fi
+
+            if [[ -z "${port}" || ! "${port}" =~ ^[0-9]+$ ]] || ((10#${port} < 1 || 10#${port} > 65535)); then
+                echoContent red " ---> Invalid port, please enter a number between 1 and 65535"
+                continue
+            fi
+            port=$((10#${port}))
+            local occPort=
+            if [[ -z "${btDomain}" ]] && occPort=$(isPortInUseByOther "${port}" "xray|sing-box"); then
+                echoContent red " ---> Port ${port} is occupied by [${occPort}], please choose another free port"
+                continue
+            fi
+            allowPort "${port}"
+            echoContent yellow "\n ---> Port: ${port}"
+            if [[ -z "${btDomain}" ]]; then
+                checkDNSIP "${domain}"
+                checkPortOpen "${port}" "${domain}" || return 1
+            fi
+            break
+        done
     fi
 }
 
@@ -2583,6 +3488,7 @@ randomNum() {
 }
 # Nginx disguise blog
 nginxBlog() {
+    mkdir -p "${nginxStaticPath}"
     if [[ -n "$1" ]]; then
         echoContent skyBlue "\nProgress$1/${totalProgress}: Add fake site"
     else
@@ -2652,33 +3558,140 @@ updateSELinuxHTTPPortT() {
     fi
 }
 
-# Check whether the Nginx service is running
+# Check whether the active Nginx runtime is running
 isNginxRunning() {
-    if [[ "${release}" == "alpine" ]]; then
-        rc-service nginx status >/dev/null 2>&1
-    else
-        systemctl is-active --quiet nginx
-    fi
+    case "${nginxRuntime:-host}" in
+    docker-managed | docker-existing)
+        isDockerAvailable && [[ -n "${nginxDockerContainer}" ]] &&
+            [[ "$(docker inspect -f '{{.State.Running}}' "${nginxDockerContainer}" 2>/dev/null)" == "true" ]]
+        ;;
+    docker-bridge-proxy)
+        return 1
+        ;;
+    *)
+        if [[ "${release}" == "alpine" ]]; then
+            rc-service nginx status >/dev/null 2>&1
+        else
+            systemctl is-active --quiet nginx
+        fi
+        ;;
+    esac
 }
 
-#Operation Nginx
+# Operation Nginx (supports host / docker-managed / docker-existing / docker-bridge-proxy; start / reload / stop)
 handleNginx() {
-    local -a nginxStart nginxStop nginxStatus
+    local action=$1
+    case "${nginxRuntime:-host}" in
+    docker-bridge-proxy)
+        return 0
+        ;;
+    docker-existing)
+        if [[ "${action}" == "stop" ]]; then
+            return 0
+        elif [[ "${action}" == "start" || "${action}" == "reload" ]]; then
+            if ! isNginxRunning; then
+                echoContent red " ---> Existing Docker Nginx container [${nginxDockerContainer}] is not running; please start it first"
+                return 1
+            fi
+            if ! docker exec "${nginxDockerContainer}" nginx -t >/etc/v2ray-agent/nginx_error.log 2>&1; then
+                echoContent red " ---> Docker Nginx [${nginxDockerContainer}] config test failed:"
+                cat /etc/v2ray-agent/nginx_error.log
+                return 1
+            fi
+            if ! docker exec "${nginxDockerContainer}" nginx -s reload >/etc/v2ray-agent/nginx_error.log 2>&1; then
+                echoContent red " ---> Docker Nginx [${nginxDockerContainer}] reload failed:"
+                cat /etc/v2ray-agent/nginx_error.log
+                return 1
+            fi
+            echoContent green " ---> Docker Nginx [${nginxDockerContainer}] reloaded successfully"
+            return 0
+        else
+            return 2
+        fi
+        ;;
+    docker-managed)
+        local cName=${nginxDockerContainer:-v2ray-agent-nginx}
+        if [[ "${action}" == "start" || "${action}" == "reload" ]]; then
+            ensureDockerManagedNginxConfig
+            if isNginxRunning; then
+                if ! docker exec "${cName}" nginx -t >/etc/v2ray-agent/nginx_error.log 2>&1; then
+                    echoContent red " ---> Managed Docker Nginx config test failed:"
+                    cat /etc/v2ray-agent/nginx_error.log
+                    return 1
+                fi
+                if ! docker exec "${cName}" nginx -s reload >/etc/v2ray-agent/nginx_error.log 2>&1; then
+                    echoContent red " ---> Managed Docker Nginx reload failed:"
+                    cat /etc/v2ray-agent/nginx_error.log
+                    return 1
+                fi
+                echoContent green " ---> Managed Docker Nginx [${cName}] reloaded successfully"
+                return 0
+            fi
+            if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "${cName}"; then
+                docker rm -f "${cName}" >/dev/null 2>&1 || true
+            fi
+            if ! docker run -d \
+                --name "${cName}" \
+                --restart unless-stopped \
+                --network host \
+                -v /etc/v2ray-agent/nginx/nginx.conf:/etc/nginx/nginx.conf:ro \
+                -v /etc/v2ray-agent/nginx/conf.d:/etc/nginx/conf.d:ro \
+                -v /etc/v2ray-agent/nginx/html:/usr/share/nginx/html:ro \
+                -v /etc/v2ray-agent/nginx/tls:/etc/v2ray-agent/tls:ro \
+                -v /etc/v2ray-agent/subscribe:/etc/v2ray-agent/subscribe:ro \
+                "${nginxDockerImage:-nginx:alpine}" >/etc/v2ray-agent/nginx_error.log 2>&1; then
+                echoContent red " ---> Failed to start managed Docker Nginx [${cName}]:"
+                cat /etc/v2ray-agent/nginx_error.log
+                return 1
+            fi
+            sleep 1
+            if ! isNginxRunning; then
+                echoContent red " ---> Managed Docker Nginx [${cName}] exited unexpectedly:"
+                docker logs --tail 30 "${cName}" 2>&1 || true
+                return 1
+            fi
+            echoContent green " ---> Managed Docker Nginx [${cName}] started successfully"
+            return 0
+        elif [[ "${action}" == "stop" ]]; then
+            if isNginxRunning; then
+                docker stop "${cName}" >/dev/null 2>&1 || return 1
+                echoContent green " ---> Managed Docker Nginx [${cName}] stopped successfully"
+            fi
+            return 0
+        else
+            return 2
+        fi
+        ;;
+    esac
+
+    local -a nginxStart nginxStop nginxReload nginxStatus
     if [[ "${release}" == "alpine" ]]; then
         nginxStart=(rc-service nginx start)
         nginxStop=(rc-service nginx stop)
+        nginxReload=(rc-service nginx reload)
         nginxStatus=(rc-service nginx status)
     else
         nginxStart=(systemctl start nginx)
         nginxStop=(systemctl stop nginx)
+        nginxReload=(systemctl reload nginx)
         nginxStatus=(systemctl is-active --quiet nginx)
     fi
 
-    if [[ "$1" == "start" ]]; then
-        if echo "${selectCustomInstallType}" | grep -qwE ",7,|,8,|,7,8,"; then
-            return 0
+    if [[ "${action}" == "start" || "${action}" == "reload" ]]; then
+        if ! nginx -t >/etc/v2ray-agent/nginx_error.log 2>&1; then
+            echoContent red " ---> Nginx config test failed:"
+            cat /etc/v2ray-agent/nginx_error.log
+            return 1
         fi
         if "${nginxStatus[@]}" >/dev/null 2>&1; then
+            if ! "${nginxReload[@]}" 2>/etc/v2ray-agent/nginx_error.log; then
+                nginx -s reload 2>/etc/v2ray-agent/nginx_error.log || {
+                    echoContent red " ---> Nginx reload failed:"
+                    cat /etc/v2ray-agent/nginx_error.log
+                    return 1
+                }
+            fi
+            echoContent green " ---> Nginx reloaded successfully"
             return 0
         fi
 
@@ -2692,12 +3705,19 @@ handleNginx() {
             if [[ "${startResult}" -ne 0 ]] || ! "${nginxStatus[@]}" >/dev/null 2>&1; then
                 echoContent red " ---> Nginx failed to start, check service logs and port usage"
                 cat /etc/v2ray-agent/nginx_error.log
+                local conflict80 conflict443
+                if conflict80=$(isPortInUseByOther 80 "nginx"); then
+                    echoContent yellow " ---> Port 80 is occupied by [${conflict80}]; check for lingering port-80 Nginx configs"
+                fi
+                if conflict443=$(isPortInUseByOther 443 "nginx"); then
+                    echoContent yellow " ---> Port 443 is occupied by [${conflict443}]; check for lingering port-443 Nginx configs"
+                fi
                 nginx -t || true
                 return 1
             fi
         fi
         echoContent green " ---> Nginx started successfully"
-    elif [[ "$1" == "stop" ]]; then
+    elif [[ "${action}" == "stop" ]]; then
         if ! "${nginxStatus[@]}" >/dev/null 2>&1; then
             return 0
         fi
@@ -4624,33 +5644,41 @@ singBoxMergeConfig() (
 #    exit 0
 #}
 
-# 初始化sing-box端口
+# Initialize sing-box port (auto-avoids occupied ports; prompts go to stderr so stdout stays pure)
 initSingBoxPort() {
     local port=$1
     if [[ -n "${port}" && -z "${lastInstallationConfig}" ]]; then
-        read -r -p " Previous port detected , Use ?[y/n]:" historyPort
+        read -r -p " Previous port (${port}) detected , Use ?[y/n]:" historyPort
         if [[ "${historyPort}" != "y" ]]; then
             port=
         else
             echo "${port}"
+            return 0
         fi
     elif [[ -n "${port}" && -n "${lastInstallationConfig}" ]]; then
         echo "${port}"
+        return 0
     fi
-    if [[ -z "${port}" ]]; then
-        read -r -p ' Enter a custom port [ Must be valid ], Ports must be unique , [ Enter ] Random port :' port
+    while true; do
+        read -r -p ' Enter a custom port [ Must be valid ], Ports must be unique , [ Enter ] Random free port :' port || return 1
         if [[ -z "${port}" ]]; then
-            port=$((RANDOM % 50001 + 10000))
+            port=$(pickFreeRandomPort 10000 60000 "xray|sing-box" || echo $((RANDOM % 50001 + 10000)))
         fi
-        if ((port >= 1 && port <= 65535)); then
-            allowPort "${port}"
-            allowPort "${port}" "udp"
-            echo "${port}"
-        else
-            echoContent red " ---> Port input error"
-            exit 0
+        if [[ ! "${port}" =~ ^[0-9]+$ ]] || ((10#${port} < 1 || 10#${port} > 65535)); then
+            echoContent red " ---> Invalid port, please enter a number between 1 and 65535" >&2
+            continue
         fi
-    fi
+        port=$((10#${port}))
+        local occ=
+        if occ=$(isPortInUseByOther "${port}" "xray|sing-box"); then
+            echoContent red " ---> Port ${port} is occupied by [${occ}], please choose another free port" >&2
+            continue
+        fi
+        allowPort "${port}" >&2
+        allowPort "${port}" "udp" >&2
+        echo "${port}"
+        return 0
+    done
 }
 
 #Initialize Xray configuration file
@@ -5219,7 +6247,6 @@ initSingBoxConfig() {
         echoContent green "\n ---> VLESS_Vision Port : ${result[-1]}"
 
         checkDNSIP "${domain}"
-        removeNginxDefaultConf
         handleSingBox stop
 
         checkPortOpen "${result[-1]}" "${domain}" || return 1
@@ -5254,7 +6281,6 @@ EOF
         echoContent green "\n ---> VLESS_WS Port : ${result[-1]}"
 
         checkDNSIP "${domain}"
-        removeNginxDefaultConf
         handleSingBox stop
         randomPathFunction
         checkPortOpen "${result[-1]}" "${domain}" || return 1
@@ -5295,7 +6321,6 @@ EOF
         echoContent green "\n ---> VMess_ws Port : ${result[-1]}"
 
         checkDNSIP "${domain}"
-        removeNginxDefaultConf
         handleSingBox stop
         randomPathFunction
         checkPortOpen "${result[-1]}" "${domain}" || return 1
@@ -5543,20 +6568,59 @@ EOF
     fi
     if echo "${selectCustomInstallType}" | grep -q ",11," || [[ "$1" == "all" ]]; then
         echoContent yellow "\n===================== configuration VMess+HTTPUpgrade =====================\n"
-        echoContent skyBlue "\n Configure VMess+HTTPUpgrade protocol port "
-        echo
-        mapfile -t result < <(initSingBoxPort "${singBoxVMessHTTPUpgradePort}")
-        echoContent green "\n ---> VMess_HTTPUpgrade Port : ${result[-1]}"
+        if [[ "${nginxRuntime:-host}" == "docker-bridge-proxy" ]]; then
+            local extPort=${bridgeHTTPUpgradePort:-443}
+            if [[ -z "${lastInstallationConfig}" ]]; then
+                read -r -p "Enter external HTTPS port on your existing bridge Docker Nginx [Enter for ${extPort}]:" inputExtPort
+                [[ -n "${inputExtPort}" ]] && extPort=${inputExtPort}
+            fi
+            if [[ ! "${extPort}" =~ ^[0-9]+$ ]] || ((10#${extPort} < 1 || 10#${extPort} > 65535)); then
+                echoContent red " ---> Port input error"
+                return 1
+            fi
+            extPort=$((10#${extPort}))
+            handleSingBox stop
+            randomPathFunction
+            rm -rf "${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf" >/dev/null 2>&1
+            local gwListen=${dockerBridgeGatewayIP:-172.17.0.1}
+            allowDockerBridgePort 31306 "${dockerBridgeIface}"
+            bridgeHTTPUpgradePort=${extPort}
+            bridgeHTTPUpgradeHost=${sslDomain}
+            saveBridgeProxyConfig
+            cat <<EOF >/etc/v2ray-agent/sing-box/conf/config/11_VMess_HTTPUpgrade_inbounds.json
+{
+    "inbounds":[
+        {
+          "type": "vmess",
+          "listen":"${gwListen}",
+          "listen_port":31306,
+          "tag":"VMessHTTPUpgrade",
+          "users":$(initSingBoxClients 11),
+          "transport": {
+            "type": "httpupgrade",
+            "path": "/${currentPath}"
+          }
+        }
+    ]
+}
+EOF
+            exportDockerBridgeProxySnippets 11
+        else
+            echoContent skyBlue "\n Configure VMess+HTTPUpgrade protocol port "
+            echo
+            mapfile -t result < <(initSingBoxPort "${singBoxVMessHTTPUpgradePort}")
+            echoContent green "\n ---> VMess_HTTPUpgrade Port : ${result[-1]}"
 
-        checkDNSIP "${domain}"
-        removeNginxDefaultConf
-        handleSingBox stop
-        randomPathFunction
-        rm -rf "${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf" >/dev/null 2>&1
-        checkPortOpen "${result[-1]}" "${domain}" || return 1
-        singBoxNginxConfig "$1" "${result[-1]}"
-        bootStartup nginx
-        cat <<EOF >/etc/v2ray-agent/sing-box/conf/config/11_VMess_HTTPUpgrade_inbounds.json
+            checkDNSIP "${domain}"
+            handleSingBox stop
+            randomPathFunction
+            rm -rf "${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf" >/dev/null 2>&1
+            checkPortOpen "${result[-1]}" "${domain}" || return 1
+            singBoxNginxConfig "$1" "${result[-1]}"
+            if [[ "${nginxRuntime:-host}" == "host" ]]; then
+                bootStartup nginx
+            fi
+            cat <<EOF >/etc/v2ray-agent/sing-box/conf/config/11_VMess_HTTPUpgrade_inbounds.json
 {
     "inbounds":[
         {
@@ -5573,6 +6637,7 @@ EOF
     ]
 }
 EOF
+        fi
     elif [[ -z "$3" ]]; then
         rm /etc/v2ray-agent/sing-box/conf/config/11_VMess_HTTPUpgrade_inbounds.json >/dev/null 2>&1
     fi
@@ -6723,14 +7788,17 @@ addNginx302() {
 # Update camouflage station
 updateNginxBlog() {
     if [[ "${coreInstallType}" == "2" ]]; then
-        echoContent red "\n ---> This feature only supports Xray-core core "
+        echoContent skyBlue "\nProgress $1/${totalProgress}: Nginx / Docker Nginx 443 Reverse Proxy Snippets"
+        echoContent yellow "Note: sing-box does not need Xray fake site; exporting bridge Docker Nginx 443 location snippets:"
+        exportDockerBridgeProxySnippets all
         exit 0
     fi
 
     echoContent skyBlue "\nProgress$1/${totalProgress}: Change disguise site"
 
     if ! echo "${currentInstallProtocolType}" | grep -q ",0," || [[ -z "${coreInstallType}" ]]; then
-        echoContent red "\n ---> Due to environmental dependencies, please install Xray-core's VLESS_TCP_TLS_Vision first"
+        echoContent yellow "\n ---> Xray VLESS_TCP_TLS_Vision not installed (exporting bridge Docker Nginx 443 snippets if applicable):"
+        exportDockerBridgeProxySnippets all
         exit 0
     fi
     echoContent red "=============================================================="
@@ -6745,8 +7813,14 @@ updateNginxBlog() {
     echoContent yellow "8.Personal blog 02"
     echoContent yellow "9.404 automatically jumps to baidu"
     echoContent yellow "10.302 redirect website"
+    echoContent yellow "11.Export bridge Docker Nginx 443 reverse-proxy snippets"
     echoContent red "=============================================================="
     read -r -p "Please select:" selectInstallNginxBlogType
+
+    if [[ "${selectInstallNginxBlogType}" == "11" ]]; then
+        exportDockerBridgeProxySnippets all
+        exit 0
+    fi
 
     if [[ "${selectInstallNginxBlogType}" == "10" ]]; then
         if [[ "${coreInstallType}" == "2" ]]; then
@@ -6766,11 +7840,9 @@ updateNginxBlog() {
             read -r -p "Please enter the domain name to be redirected, for example https://www.baidu.com:" redirectDomain
             removeNginx302
             addNginx302 "${redirectDomain}"
-            handleNginx stop
-            handleNginx start
-            if ! isNginxRunning; then
+            if ! handleNginx reload; then
                 backupNginxConfig restoreBackup
-                handleNginx start
+                handleNginx reload
                 exit 0
             fi
             checkNginx302
@@ -6778,11 +7850,13 @@ updateNginxBlog() {
         fi
         if [[ "${redirectStatus}" == "2" ]]; then
             removeNginx302
+            handleNginx reload || true
             echoContent green " ---> Removed 302 redirect successfully"
             exit 0
         fi
     fi
     if [[ "${selectInstallNginxBlogType}" =~ ^[1-9]$ ]]; then
+        mkdir -p "${nginxStaticPath}"
         rm -rf "${nginxStaticPath}*"
 
         if [[ "${release}" == "alpine" ]]; then
@@ -6813,26 +7887,59 @@ unInstall() {
         return 1
     }
     # checkBTPanel
-    echoContent yellow " ---> The script will not delete acme related configurations. To delete, please execute manually [rm -rf /root/.acme.sh]"
-    handleNginx stop
-    if ! isNginxRunning; then
-        echoContent green " ---> Stop Nginx successfully"
+    echoContent yellow " ---> The script will not delete acme configs or external source certificates. To delete acme manually: [rm -rf /root/.acme.sh]"
+
+    local hadManagedNginx=false
+    if hasManagedNginxConfig; then
+        hadManagedNginx=true
     fi
+
     removeCoreService xray || { echoContent red " ---> Xray service cleanup failed; uninstall stopped"; return 1; }
     removeCoreService sing-box || { echoContent red " ---> sing-box service cleanup failed; uninstall stopped"; return 1; }
 
-    rm -rf /etc/v2ray-agent
-    rm -rf ${nginxConfigPath}alone.conf
-    rm -rf ${nginxConfigPath}checkPortOpen.conf >/dev/null 2>&1
-    rm -rf "${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf" >/dev/null 2>&1
-    rm -rf ${nginxConfigPath}checkPortOpen.conf >/dev/null 2>&1
-
+    rm -f "${nginxConfigPath}alone.conf"
+    rm -f "${nginxConfigPath}checkPortOpen.conf" >/dev/null 2>&1
+    rm -f "${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf" >/dev/null 2>&1
     unInstallSubscribe || return 1
 
     if [[ -d "${nginxStaticPath}" && -f "${nginxStaticPath}/check" ]]; then
         rm -rf "${nginxStaticPath}"
         echoContent green " ---> Deletion of fake website completed"
     fi
+
+    case "${nginxRuntime:-host}" in
+    docker-managed)
+        local cName=${nginxDockerContainer:-v2ray-agent-nginx}
+        if isDockerAvailable && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "${cName}"; then
+            docker rm -f "${cName}" >/dev/null 2>&1 || true
+            echoContent green " ---> Removed managed Docker Nginx container [${cName}]"
+        fi
+        ;;
+    docker-existing)
+        if [[ "${hadManagedNginx}" == true ]] && isNginxRunning; then
+            handleNginx reload || true
+            echoContent green " ---> Removed script configs from Docker Nginx [${nginxDockerContainer}] and reloaded"
+        fi
+        ;;
+    docker-bridge-proxy)
+        echoContent yellow " ---> Shared bridge Docker Nginx container untouched; remove included reverse-proxy snippets if no longer needed"
+        ;;
+    *)
+        if [[ "${hadManagedNginx}" == true ]]; then
+            if hasOtherHostNginxSites && isNginxRunning; then
+                handleNginx reload || true
+                echoContent green " ---> Other host Nginx sites detected; reloaded host Nginx without stopping it"
+            else
+                handleNginx stop
+                if ! isNginxRunning; then
+                    echoContent green " ---> Stop Nginx successfully"
+                fi
+            fi
+        fi
+        ;;
+    esac
+
+    rm -rf /etc/v2ray-agent
 
     rm -rf /usr/bin/vasma
     rm -rf /usr/sbin/vasma
@@ -11219,30 +12326,31 @@ customSingBoxInstall() {
         echoContent red " ---> Separate multiple selections with commas "
         exit 0
     fi
-    if [[ "${selectCustomInstallType: -1}" != "," ]]; then
-        selectCustomInstallType="${selectCustomInstallType},"
-    fi
-    if [[ "${selectCustomInstallType:0:1}" != "," ]]; then
-        selectCustomInstallType=",${selectCustomInstallType},"
-    fi
+    selectCustomInstallType=$(normalizeSingBoxInstallSelection "${selectCustomInstallType}")
 
     if [[ "${selectCustomInstallType//,/}" =~ ^[0-9]+$ ]]; then
         readLastInstallationConfig
         unInstallSubscribe || return 1
         totalProgress=9
         installTools 1 || return 1
-        # Apply for tls
-        if echo "${selectCustomInstallType}" | grep -q -E ",0,|,1,|,3,|,4,|,6,|,9,|,10,|,11,|,13,"; then
+        # Configure domain & TLS (protocol 11 alone in docker-bridge-proxy mode needs domain only)
+        if singBoxSelectionNeedsCertificate "${selectCustomInstallType}"; then
             initTLSNginxConfig 2 || return 1
             installTLS 3 || return 1
-            handleNginx stop || return 1
+        elif singBoxSelectionUsesNginxFrontend "${selectCustomInstallType}"; then
+            initTLSNginxConfig 2 || return 1
         fi
 
         installSingBox 4 || return 1
         installSingBoxService 5 || return 1
-        handleNginx stop || return 1
-        reinstallCoreConfig sing-box custom 6 start || return 1
-        installCronTLS 7
+        local nginxMode=skip
+        if singBoxSelectionNeedsNginx "${selectCustomInstallType}"; then
+            nginxMode=start
+        fi
+        reinstallCoreConfig sing-box custom 6 "${nginxMode}" || return 1
+        if singBoxSelectionNeedsCertificate "${selectCustomInstallType}"; then
+            installCronTLS 7
+        fi
         # 生成账号
         checkGFWStatue 8
         showAccounts 9
@@ -11259,8 +12367,6 @@ installXrayReality() {
     unInstallSubscribe || return 1
     totalProgress=6
     installTools 1 || return 1
-
-    handleNginx stop || return 1
 
     # 安装Xray
     installXray 2 false || return 1
@@ -11281,7 +12387,6 @@ installSingBoxReality() {
 
     installSingBox 2 || return 1
     installSingBoxService 3 || return 1
-    handleNginx stop || return 1
     reinstallCoreConfig sing-box custom 4 skip || return 1
     # 生成账号
     checkGFWStatue 5
@@ -11337,7 +12442,6 @@ customXrayInstall() {
             fi
         fi
 
-        handleNginx stop || return 1
         # 随机path
         if echo "${selectCustomInstallType}" | grep -qE ",1,|,2,|,3,|,5,|,12,|,14,"; then
             randomPathFunction 4
@@ -11425,7 +12529,6 @@ xrayCoreInstall() {
         installTLS 4 || return 1
     fi
 
-    handleNginx stop || return 1
     randomPathFunction 5
 
     # Install Xray
@@ -11465,11 +12568,13 @@ singBoxInstall() {
         installTLS 4 || return 1
     fi
 
-    handleNginx stop || return 1
-
     installSingBox 5 || return 1
     installSingBoxService 6 || return 1
-    reinstallCoreConfig sing-box all 7 start || return 1
+    local nginxMode=skip
+    if singBoxSelectionNeedsNginx ""; then
+        nginxMode=start
+    fi
+    reinstallCoreConfig sing-box all 7 "${nginxMode}" || return 1
     installCronTLS 8
     # 生成账号
     showAccounts 9
@@ -11548,7 +12653,7 @@ manageAccount() {
     fi
 }
 
-# 安装订阅
+# Install subscription (supports host / docker-managed / docker-existing / docker-bridge-proxy)
 installSubscribe() {
     readNginxSubscribe
     local nginxSubscribeListen=
@@ -11557,14 +12662,38 @@ installSubscribe() {
     local SSLType=
     local listenIPv6=
     if [[ -z "${subscribePort}" ]]; then
+        if isDockerAvailable && [[ ! -f /etc/v2ray-agent/nginx_runtime.conf ]]; then
+            selectNginxRuntime subscribe || return 1
+        fi
 
-        nginxVersion=$(nginx -v 2>&1)
+        if [[ "${nginxRuntime:-host}" == "docker-bridge-proxy" ]]; then
+            local subExtPort=${bridgeSubscribePort:-443}
+            local subHost=${currentHost:-${domain}}
+            if [[ -z "${subHost}" ]]; then
+                read -r -p "Enter domain for subscription access on your bridge Docker Nginx:" subHost
+            fi
+            read -r -p "Enter external HTTPS port on your bridge Docker Nginx [Enter for ${subExtPort}]:" inputSubPort
+            [[ -n "${inputSubPort}" ]] && subExtPort=${inputSubPort}
+            bridgeSubscribePort=${subExtPort}
+            bridgeSubscribeHost=${subHost}
+            saveBridgeProxyConfig
+            exportDockerBridgeProxySnippets subscribe
+            readNginxSubscribe
+            return 0
+        fi
 
-        if echo "${nginxVersion}" | grep -q "not found" || [[ -z "${nginxVersion}" ]]; then
+        if [[ "${nginxRuntime:-host}" == "docker-managed" ]]; then
+            ensureDockerManagedNginxConfig
+        fi
+
+        nginxVersion=$(getNginxVersion)
+
+        if [[ "${nginxRuntime:-host}" == "host" ]] && { echo "${nginxVersion}" | grep -q "not found" || [[ -z "${nginxVersion}" ]]; }; then
             echoContent yellow " Not detected: nginx, Subscription service is unavailable \n"
             read -r -p " Install [y/n]?" installNginxStatus
             if [[ "${installNginxStatus}" == "y" ]]; then
                 installNginxTools || return 1
+                nginxVersion=$(getNginxVersion)
             else
                 echoContent red " ---> Cancel installation nginx\n"
                 exit 0
@@ -11575,6 +12704,7 @@ installSubscribe() {
         mapfile -t result < <(initSingBoxPort "${subscribePort}")
         echo
         echoContent yellow " ---> Configure the subscription cover website \n"
+        mkdir -p "${nginxConfigPath}" "${nginxStaticPath}"
         nginxBlog
         echo
         local httpSubscribeStatus=
@@ -11582,6 +12712,10 @@ installSubscribe() {
         if ! echo "${selectCustomInstallType}" | grep -qE ",0,|,1,|,2,|,3,|,4,|,5,|,6,|,9,|,10,|,11,|,13,|,14," && ! echo "${currentInstallProtocolType}" | grep -qE ",0,|,1,|,2,|,3,|,4,|,5,|,6,|,9,|,10,|,11,|,13,|14," && [[ -z "${domain}" ]]; then
             httpSubscribeStatus=true
         fi
+
+        local confRoot=${nginxContainerStaticPath:-${nginxStaticPath}}
+        local confTlsDir=${nginxContainerTLSPath:-/etc/v2ray-agent/tls}
+        local confSubDir=${nginxContainerSubscribePath:-/etc/v2ray-agent/subscribe}
 
         if [[ "${httpSubscribeStatus}" == "true" ]]; then
 
@@ -11601,9 +12735,10 @@ installSubscribe() {
                 subscribeServerName="${domain}"
             fi
 
+            syncNginxRuntimeCerts "${subscribeServerName}" || return 1
             SSLType="ssl"
             serverName="server_name ${subscribeServerName};"
-            nginxSubscribeSSL="ssl_certificate /etc/v2ray-agent/tls/${subscribeServerName}.crt;ssl_certificate_key /etc/v2ray-agent/tls/${subscribeServerName}.key;"
+            nginxSubscribeSSL="ssl_certificate ${confTlsDir}/${subscribeServerName}.crt;ssl_certificate_key ${confTlsDir}/${subscribeServerName}.key;"
         fi
         if [[ -n "$(curl --connect-timeout 2 -s -6 http://www.cloudflare.com/cdn-cgi/trace | grep "ip" | cut -d "=" -f 2)" ]]; then
             listenIPv6="listen [::]:${result[-1]} ${SSLType};"
@@ -11614,33 +12749,36 @@ installSubscribe() {
             nginxSubscribeListen="listen ${result[-1]} ${SSLType} so_keepalive=on;${listenIPv6}"
         fi
 
+        removeNginxDefaultConf
+        ensureNginxServerNamesHashBucketSize
         cat <<EOF >${nginxConfigPath}subscribe.conf
 server {
     ${nginxSubscribeListen}
     ${serverName}
     ${nginxSubscribeSSL}
     ssl_protocols              TLSv1.2 TLSv1.3;
-    ssl_ciphers                TLS13_AES_128_GCM_SHA256:TLS13_AES_256_GCM_SHA384:TLS13_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305;
+    ssl_ciphers                TLS13_AES_128_GCM_SHA256:TLS13_AES_256_GCM_SHA384:TLS13_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM_SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305;
     ssl_prefer_server_ciphers  on;
 
     resolver                   1.1.1.1 valid=60s;
     resolver_timeout           2s;
     client_max_body_size 100m;
-    root ${nginxStaticPath};
+    root ${confRoot};
     location ~ ^/s/(clashMeta|default|clashMetaProfiles|sing-box|sing-box_profiles)/(.*) {
         default_type 'text/plain; charset=utf-8';
-        alias /etc/v2ray-agent/subscribe/\$1/\$2;
+        alias ${confSubDir}/\$1/\$2;
     }
     location / {
     }
 }
 EOF
-        bootStartup nginx
-        handleNginx stop
-        handleNginx start
+        if [[ "${nginxRuntime:-host}" == "host" ]]; then
+            bootStartup nginx
+        fi
+        handleNginx reload || return 1
     fi
-    if ! isNginxRunning; then
-        handleNginx start
+    if [[ "${nginxRuntime:-host}" != "docker-bridge-proxy" ]] && ! isNginxRunning; then
+        handleNginx start || return 1
     fi
 }
 # 卸载订阅
@@ -11675,6 +12813,11 @@ unInstallSubscribe() {
         fi
     fi
     rm -f "${subscribeConfig}" || return 1
+    if [[ -f /etc/v2ray-agent/nginx_bridge_proxy.conf ]]; then
+        bridgeSubscribePort=
+        bridgeSubscribeHost=
+        saveBridgeProxyConfig
+    fi
     subscribePort=
     subscribeDomain=
     subscribeType=
