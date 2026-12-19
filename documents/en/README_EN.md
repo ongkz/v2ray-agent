@@ -11,11 +11,15 @@
 
 An installation and management script for Xray-core and sing-box, with regular host deployment and standalone Docker Reality deployment.
 
+> Forked from upstream [mack-a/v2ray-agent](https://github.com/mack-a/v2ray-agent) under AGPL-3.0, enhanced with Nginx decoupling, Docker Nginx adaptation, and existing certificate / remote certd reload support.
+
 ## Features
 
 *   **Multi-core Support:** Supports Xray-core and sing-box, either separately or in combination.
 *   **Multi-protocol Support:** Supports VLESS (TLS, Reality, XHTTP), VMess, Trojan, Hysteria2, Tuic, NaiveProxy, AnyTLS, and standalone SOCKS5 inbound.
-*   **TLS and Reality:** TLS protocols can use acme.sh for automatic certificate issuance and renewal; Reality supports deployment without a domain.
+*   **Nginx-Free Deployment & Port 80/443 Avoidance:** sing-box protocols (all except `11.VMess+HTTPUpgrade`, including AnyTLS) and Xray (Hysteria2 / Reality / XHTTP+TLS) run without installing or touching Nginx or port 80; `checkPortOpen` uses `socat`; occupied port 80/443 are avoided automatically.
+*   **Docker Nginx Adaptation:** Supports host native Nginx, managed `v2ray-agent-nginx` (`--network host`, zero 80/443 binding), reusing an existing `--network host` Docker Nginx container, and sharing an existing `bridge` Docker Nginx port 443 via generated `location` snippets.
+*   **TLS, Existing Certificates & Remote certd Reload:** Scans `/root` & `/home` (or custom directories) for existing certificates with OpenSSL public-key pairing and symlink binding, provides `/bin/bash /etc/v2ray-agent/install.sh ReloadTLS` for remote certd post-deploy hooks, and keeps on-demand `acme.sh` and domain-free Reality.
 *   **Easy Management:** Provides menus for users, configurations, core versions, logs, and certificates, with QR codes and client node output.
 *   **Subscription Support:** Generates and manages subscription links, including remote subscription configuration.
 *   **Traffic Routing:** Provides WARP/WireGuard (IPv4/IPv6), IPv6, SOCKS5, DNS, VMess+WS, and SNI reverse-proxy routing.
@@ -33,7 +37,7 @@ An installation and management script for Xray-core and sing-box, with regular h
 ### Installation
 
 ```
-wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/install.sh" && chmod 700 /root/install.sh && /root/install.sh
+wget -O /root/install.sh --no-check-certificate "https://raw.githubusercontent.com/ongkz/v2ray-agent/master/shell/install_en.sh" && chmod 700 /root/install.sh && /root/install.sh
 ```
 
 ### Usage
@@ -44,10 +48,18 @@ After installation, run the following command to open the management menu again:
 vasma
 ```
 
+### Remote certd Post-Deploy Hook (Optional)
+
+If a remote `certd` instance pushes renewed certificates to this host over SSH/SFTP, configure the following post-deploy SSH command:
+
+```
+/bin/bash /etc/v2ray-agent/install.sh ReloadTLS
+```
+
 ### Docker Reality
 
 ```
-wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/shell/docker_reality_en.sh" && chmod 700 /root/docker_reality_en.sh && /root/docker_reality_en.sh
+wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/ongkz/v2ray-agent/master/shell/docker_reality_en.sh" && chmod 700 /root/docker_reality_en.sh && /root/docker_reality_en.sh
 ```
 
 The Docker launcher supports Reality Vision, Reality XHTTP, or both modes. After installation, run `vasmad` to reopen its menu. See the [Docker Reality guide](https://www.v2ray-agent.com/archives/019e1b57-92b3-70ab-8919-cdf8c0bb4fe9).
@@ -68,7 +80,7 @@ The Docker launcher supports Reality Vision, Reality XHTTP, or both modes. After
 
 *   **Telegram:** [Channel](https://t.me/v2rayAgentChannel) | [Group](https://t.me/technologyshare)
 *   **Website:** [Official](https://www.v2ray-agent.com/) | [Backup](https://www.592083.xyz/)
-*   **Feedback:** [Submit an issue](https://github.com/mack-a/v2ray-agent/issues)
+*   **Feedback:** [Submit an issue](https://github.com/ongkz/v2ray-agent/issues) | [Upstream](https://github.com/mack-a/v2ray-agent)
 *   **X:** [Link](https://x.com/v2rayagent)
 
 ## Donation

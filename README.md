@@ -11,11 +11,15 @@
 
 基于 Bash 的 Xray-core / sing-box 安装与管理脚本，支持普通主机部署和 Docker Reality 独立部署。
 
+> 本仓库 Fork 自上游 [mack-a/v2ray-agent](https://github.com/mack-a/v2ray-agent)（遵循 AGPL-3.0 协议），并针对非必要 Nginx 解耦、Docker Nginx 共存与外部证书/certd 联动做了增强。
+
 ## 功能
 
 *   **多核心支持:** 支持 Xray-core 和 sing-box，可按需安装单核心或组合使用.
 *   **多协议支持:** 支持 VLESS（TLS、Reality、XHTTP）、VMess、Trojan、Hysteria2、Tuic、NaiveProxy、AnyTLS，以及独立 SOCKS5 入站.
-*   **TLS 与 Reality:** TLS 协议可通过 acme.sh 自动申请和续订证书；Reality 支持无域名部署.
+*   **零 Nginx 独立部署与 80/443 避让:** sing-box（除 `11.VMess+HTTPUpgrade` 外全部 10 个协议，含 AnyTLS）及 Xray（Hysteria2 / Reality / XHTTP+TLS）全程无需 Nginx、不占用 80 端口；安装期端口检测改用 `socat`；需 Nginx 时自动避让已占用的 80/443 端口.
+*   **Docker Nginx 全场景适配:** 支持宿主机原生 Nginx、脚本专用 `v2ray-agent-nginx`（`--network host` 零 80/443）、复用已有 `--network host` Docker Nginx 容器，以及共用已有 `bridge` Docker Nginx 443 端口的反代模式与 `location` 片段导出.
+*   **TLS、外部证书与 certd 联动:** 支持自动扫描 `/root` 与 `/home`（或自定义目录）已有证书并按 OpenSSL 公钥指纹精确配对软链绑定，提供 `/bin/bash /etc/v2ray-agent/install.sh ReloadTLS` 钩子适配远端 certd 自动安全重载，同时保留按需 `acme.sh`（DNS API / standalone）与无域名 Reality 部署.
 *   **易于管理:** 提供菜单管理用户、配置、核心版本、日志和证书，并支持二维码及客户端节点信息输出.
 *   **订阅支持:** 生成和管理订阅链接，支持远程订阅配置.
 *   **分流管理:** 提供 WARP/WireGuard（IPv4/IPv6）、IPv6、SOCKS5、DNS、VMess+WS、SNI 反向代理等分流能力，可用于流媒体等场景.
@@ -33,7 +37,7 @@
 ### 安装脚本版
 
 ```
-wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/install.sh" && chmod 700 /root/install.sh && /root/install.sh
+wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/ongkz/v2ray-agent/master/install.sh" && chmod 700 /root/install.sh && /root/install.sh
 ```
 
 ### 使用
@@ -44,9 +48,17 @@ wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/mack-
 vasma
 ```
 
+### 远端 certd 证书更新联动（可选）
+
+如果由外部机器上的 `certd` 通过 SSH/SFTP 推送证书至本机，可在 certd 的部署后置 SSH 命令中配置：
+
+```
+/bin/bash /etc/v2ray-agent/install.sh ReloadTLS
+```
+
 ### 安装Docker版
 ```
-wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/shell/docker_reality.sh" && chmod 700 /root/docker_reality.sh && /root/docker_reality.sh
+wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/ongkz/v2ray-agent/master/shell/docker_reality.sh" && chmod 700 /root/docker_reality.sh && /root/docker_reality.sh
 ```
 
 ### 使用 
@@ -77,7 +89,7 @@ vasmad
 
 *   **Telegram:** [频道](https://t.me/v2rayAgentChannel) | [群组](https://t.me/technologyshare)
 *   **网站:** [官网](https://www.v2ray-agent.com/) | [备用](https://www.592083.xyz/)
-*   **反馈:** [提交 issue](https://github.com/mack-a/v2ray-agent/issues)
+*   **反馈:** [提交 issue](https://github.com/ongkz/v2ray-agent/issues) | [上游仓库](https://github.com/mack-a/v2ray-agent)
 *   **X:** [链接](https://x.com/v2rayagent)
 
 ## 捐赠
